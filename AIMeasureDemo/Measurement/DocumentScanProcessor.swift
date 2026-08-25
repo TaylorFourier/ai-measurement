@@ -1,15 +1,19 @@
 import Foundation
 import UIKit
 
-/// Coordinates DocRes with the deterministic selected-paper perspective correction.
+/// Production document scan used before geometry recognition.
+///
+/// The pipeline is model-free: Vision detects the selected paper boundary, Core Image
+/// performs perspective correction, and OpenCV normalizes broad illumination while
+/// preserving colored engineering strokes.
 final class DocumentScanProcessor: @unchecked Sendable {
     struct Result: @unchecked Sendable {
         let scannedImage: UIImage
         let pageConfidence: Float
         let pageProcessingDuration: TimeInterval
         let totalProcessingDuration: TimeInterval
-        let usedDewarping: Bool
-        let usedRestoration: Bool
+        let openCVProcessingDuration: TimeInterval
+        let usedOpenCVEnhancement: Bool
         let warnings: [String]
     }
 
@@ -30,46 +34,29 @@ final class DocumentScanProcessor: @unchecked Sendable {
 
     private static func processSynchronously(_ transfer: Transfer) throws -> Result {
         let start = ProcessInfo.processInfo.systemUptime
-        let engine = DocResEngine()
         let pageDetector = A4PageDetector(paperSizeMM: transfer.paperSizeMM)
-        let normalized = try pageDetector.normalizeOrientation(transfer.image)
         var warnings: [String] = []
-        var usedDewarping = false
-        let geometryInput: UIImage
-        do {
-            geometryInput = try engine.dewarp(normalized)
-            usedDewarping = true
-        } catch {
-            geometryInput = normalized
-            warnings.append("弯曲校正已回退：\(error.localizedDescription)")
-        }
+        let page = try pageDetector.process(transfer.image)
+        try Task.checkCancellation()
 
-        let page: A4PageDetector.DetectionResult
-        do {
-            page = try pageDetector.process(geometryInput)
-        } catch where usedDewarping {
-            // A bad displacement field must never make the legacy page detector unusable.
-            warnings.append("弯曲校正结果未找到可靠纸边，已使用原照片的纸边。")
-            page = try pageDetector.process(normalized)
-            usedDewarping = false
-        }
-
+        let openCVStart = ProcessInfo.processInfo.systemUptime
         var scannedImage = page.correctedImage
-        var usedRestoration = false
+        var usedOpenCVEnhancement = false
         do {
-            scannedImage = try engine.restoreForScanning(scannedImage)
-            usedRestoration = true
+            scannedImage = try OpenCVDocumentScanner.scanImage(scannedImage, style: .color)
+            usedOpenCVEnhancement = true
         } catch {
-            warnings.append("文档画面增强已回退：\(error.localizedDescription)")
+            warnings.append("OpenCV 画面增强已回退：\(error.localizedDescription)")
         }
+        let openCVDuration = ProcessInfo.processInfo.systemUptime - openCVStart
 
         return Result(
             scannedImage: scannedImage,
             pageConfidence: page.confidence,
             pageProcessingDuration: page.processingDuration,
             totalProcessingDuration: ProcessInfo.processInfo.systemUptime - start,
-            usedDewarping: usedDewarping,
-            usedRestoration: usedRestoration,
+            openCVProcessingDuration: openCVDuration,
+            usedOpenCVEnhancement: usedOpenCVEnhancement,
             warnings: warnings
         )
     }

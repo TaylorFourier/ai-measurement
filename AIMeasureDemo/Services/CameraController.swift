@@ -483,8 +483,8 @@ private final class CameraCaptureEngine: NSObject, @unchecked Sendable {
             let oneX = min(max(CGFloat(1), camera.minAvailableVideoZoomFactor), camera.maxAvailableVideoZoomFactor)
             camera.videoZoomFactor = oneX
 
-            // Use the camera's calibrated rectilinear correction before DocRes handles
-            // paper-specific perspective and curvature. Content-aware correction is
+            // Use the camera's calibrated rectilinear correction before Vision handles
+            // the paper-specific perspective. Content-aware correction is
             // intentionally not enabled because it can warp straight engineering lines.
             if camera.isGeometricDistortionCorrectionSupported {
                 camera.isGeometricDistortionCorrectionEnabled = true

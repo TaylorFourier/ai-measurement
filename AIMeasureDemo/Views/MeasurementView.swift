@@ -381,7 +381,7 @@ struct MeasurementView: View {
         model.updatePaperSize(selectedPaperSizeMM)
 
         do {
-            statusMessage = "正在裁切纸张、校正弯曲并恢复文档画面…"
+            statusMessage = "正在检测纸张、校正透视并均衡文档画面…"
             let scan = try await scanProcessor.process(image, paperSizeMM: selectedPaperSizeMM)
             let rectifiedImage = scan.scannedImage
             pageConfidence = scan.pageConfidence
@@ -411,8 +411,7 @@ struct MeasurementView: View {
                 ].compactMap { $0 }.joined(separator: "，")
                 let completionMessage = "完成：已自动识别 \(lineResult.lines.count) 条直线、\(lineResult.circles.count) 个圆"
                     + (filteringSummary.isEmpty ? "" : "；\(filteringSummary)")
-                    + (scan.usedDewarping ? "；已校正纸面弯曲" : "")
-                    + (scan.usedRestoration ? "；已恢复曝光、阴影与对比度" : "")
+                    + (scan.usedOpenCVEnhancement ? "；已用 OpenCV 均衡光照与对比度" : "")
                     + (scan.warnings.isEmpty ? "" : "；\(scan.warnings.joined(separator: "；"))")
                     + "，可缩放查看或继续手动标点。"
 #if DEBUG

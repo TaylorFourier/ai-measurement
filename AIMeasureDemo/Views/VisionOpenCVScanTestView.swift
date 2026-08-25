@@ -68,7 +68,7 @@ struct VisionOpenCVScanTestView: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("Apple Vision + Core Image + OpenCV", systemImage: "doc.viewfinder")
                 .font(.headline)
-            Text("先检测纸张并纠正透视，再进行光照均衡、灰度或黑白扫描。全程本机运行，不使用神经网络模型，适合与 DocRes 效果和速度直接比较。")
+            Text("先检测纸张并纠正透视，再进行光照均衡、灰度或黑白扫描。全程本机运行，不使用神经网络模型，并可独立检查每个处理阶段。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 

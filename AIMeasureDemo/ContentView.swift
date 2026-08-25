@@ -4,7 +4,6 @@ private enum AppTab: Hashable {
     case paper
     case spatial
     case visionScan
-    case docRes
 }
 
 struct ContentView: View {
@@ -56,13 +55,6 @@ struct ContentView: View {
             }
             .tag(AppTab.visionScan)
 
-            NavigationStack {
-                DocResTestView()
-            }
-            .tabItem {
-                Label("DocRes", systemImage: "wand.and.rays")
-            }
-            .tag(AppTab.docRes)
         }
         .tint(.blue)
         .onAppear {
@@ -100,7 +92,7 @@ struct ContentView: View {
 
     private func cameraTab(for tab: AppTab) -> AppTab? {
         switch tab {
-        case .docRes, .visionScan:
+        case .visionScan:
             nil
         case .paper, .spatial:
             tab
