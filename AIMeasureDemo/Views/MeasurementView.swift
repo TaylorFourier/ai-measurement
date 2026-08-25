@@ -26,6 +26,7 @@ struct MeasurementView: View {
 #endif
 
     private let lineDetector = DrawingLineDetector()
+    private let scanProcessor = DocumentScanProcessor()
 
     var body: some View {
         ScrollView {
@@ -198,7 +199,7 @@ struct MeasurementView: View {
             paperSizeCard
 
             if isProcessing {
-                ProgressView("正在矫正页面并识别直线与圆…")
+                ProgressView("正在扫描页面、校正弯曲并识别图元…")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -380,14 +381,15 @@ struct MeasurementView: View {
         model.updatePaperSize(selectedPaperSizeMM)
 
         do {
-            let page = try await makePageDetector().detectAndCorrect(image)
-            let rectifiedImage = page.correctedImage
-            pageConfidence = page.confidence
-            pageProcessingDuration = page.processingDuration
+            statusMessage = "正在裁切纸张、校正弯曲并恢复文档画面…"
+            let scan = try await scanProcessor.process(image, paperSizeMM: selectedPaperSizeMM)
+            let rectifiedImage = scan.scannedImage
+            pageConfidence = scan.pageConfidence
+            pageProcessingDuration = scan.totalProcessingDuration
 
             correctedImage = rectifiedImage
             camera.clearCapturedImage()
-            statusMessage = "页面已矫正，正在识别直线与圆…"
+            statusMessage = "文档扫描完成，正在识别直线与圆…"
 
             do {
                 let lineResult = try await lineDetector.detect(
@@ -409,6 +411,9 @@ struct MeasurementView: View {
                 ].compactMap { $0 }.joined(separator: "，")
                 let completionMessage = "完成：已自动识别 \(lineResult.lines.count) 条直线、\(lineResult.circles.count) 个圆"
                     + (filteringSummary.isEmpty ? "" : "；\(filteringSummary)")
+                    + (scan.usedDewarping ? "；已校正纸面弯曲" : "")
+                    + (scan.usedRestoration ? "；已恢复曝光、阴影与对比度" : "")
+                    + (scan.warnings.isEmpty ? "" : "；\(scan.warnings.joined(separator: "；"))")
                     + "，可缩放查看或继续手动标点。"
 #if DEBUG
                 if runsLegacyLineComparison {
@@ -428,7 +433,7 @@ struct MeasurementView: View {
 #if DEBUG
                 legacyLineComparison = nil
 #endif
-                statusMessage = "页面已矫正，但\(error.localizedDescription)"
+                statusMessage = "文档扫描已完成，但\(error.localizedDescription)"
                 statusIsError = true
             }
         } catch {
@@ -482,10 +487,6 @@ struct MeasurementView: View {
     private var effectivePaperDescription: String {
         let size = selectedPaperSizeMM
         return String(format: "%.1f × %.1f mm（%@）", size.width, size.height, paperOrientation.title)
-    }
-
-    private func makePageDetector() -> A4PageDetector {
-        A4PageDetector(paperSizeMM: selectedPaperSizeMM)
     }
 
     private func refreshReadyMessage() {
