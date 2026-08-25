@@ -1,0 +1,17 @@
+.DS_Store
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+
+# Generated experiment artifacts. Source fixtures and research data remain versioned.
+output/
+tmp/
+
+# Local Python/Core ML conversion environments and caches.
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+
