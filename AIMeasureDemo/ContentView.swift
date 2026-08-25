@@ -3,6 +3,7 @@ import SwiftUI
 private enum AppTab: Hashable {
     case paper
     case spatial
+    case visionScan
     case docRes
 }
 
@@ -48,6 +49,14 @@ struct ContentView: View {
             .tag(AppTab.spatial)
 
             NavigationStack {
+                VisionOpenCVScanTestView()
+            }
+            .tabItem {
+                Label("扫描", systemImage: "doc.viewfinder")
+            }
+            .tag(AppTab.visionScan)
+
+            NavigationStack {
                 DocResTestView()
             }
             .tabItem {
@@ -90,7 +99,12 @@ struct ContentView: View {
     }
 
     private func cameraTab(for tab: AppTab) -> AppTab? {
-        tab == .docRes ? nil : tab
+        switch tab {
+        case .docRes, .visionScan:
+            nil
+        case .paper, .spatial:
+            tab
+        }
     }
 
     /// Revokes every old start immediately, waits for AVFoundation to complete

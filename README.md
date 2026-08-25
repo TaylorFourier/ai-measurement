@@ -8,6 +8,7 @@
 - **手动补测**：自动结果之外仍可选择、拖动 A/B 两点，并按 `1:N` 比例换算工程距离。
 - **相机交互**：拍摄时可点击屏幕对焦、双指缩放；拍摄后可最高 8 倍缩放并拖动结果图。
 - **空间测量**：使用 ARKit 世界跟踪，优先以 LiDAR 场景深度确定 A/B 三维坐标。
+- **传统扫描对照**：独立“扫描”入口使用 Apple Vision 检测纸张、Core Image 透视校正，再由 OpenCV 输出彩色、灰度或黑白扫描图，便于与 DocRes 直接比较。
 
 双摄实验入口已按当前产品要求暂时移除。
 
@@ -31,6 +32,12 @@ Core ML 包来自 [DocRes 官方仓库](https://github.com/ZZZHANG-jx/DocRes)的
 
 模型转换可复现：`tools/convert_docres_coreml.py` 会在读取 checkpoint 前校验固定 SHA-256，并以 `weights_only=True` 加载；`tools/validate_docres_coreml.py` 用同一随机输入对比官方 PyTorch 与 Core ML 的数值输出。模型或某一步推理失败时，主流程会回退到原有的系统页面检测和透视校正，不阻断测量。
 
+## 传统文档扫描（Vision + Core Image + OpenCV）
+
+底部“扫描”标签页提供完全本地、无需神经网络模型的对照流程：Vision 从照片候选矩形中优先选择面积更大的完整纸张，Core Image 将其纠正为精确 A4 比例，OpenCV 再执行宽尺度光照均衡和保守降噪。彩色模式保留图纸颜色；灰度模式用于黑色工程图；黑白模式采用全局 Otsu 阈值，避免把拍摄显示器时的摩尔纹误认为文档线条。
+
+OpenCV 固定为 `4.10.0`，通过 [opencv-spm](https://github.com/yeatse/opencv-spm) 的 XCFramework 接入并由 `Package.resolved` 锁定提交。二进制由 Xcode 首次构建时自动下载，不存入本仓库。Objective-C++ 桥接位于 `AIMeasureDemo/OpenCV`，扫描编排位于 `VisionOpenCVScanProcessor.swift`。OpenCV 采用 Apache License 2.0，许可副本保留在 `AIMeasureDemo/OpenCV/OpenCV-LICENSE.txt`。
+
 ## 自动图元识别
 
 页面矫正后，应用使用系统视觉框架提取轮廓，再按实际纸张宽高换算毫米长度。短碎片会先保留，随后依据方向、横向偏移和断口宽度进行多轮共线合并，因此被尺寸文字、箭头或轻微噪点打断的直线仍可恢复为整体。页面外框、重复墨线双边和文字小笔画会被过滤。圆形使用带角度覆盖验证的鲁棒拟合，即使被直径线或斜线穿过，也只输出一个直径/圆周结果。复杂图纸最多保留 120 条结构直线，并使用单层异步画布统一绘制。
@@ -46,9 +53,10 @@ Core ML 包来自 [DocRes 官方仓库](https://github.com/ZZZHANG-jx/DocRes)的
 1. 用 Xcode 打开 `AIMeasureDemo.xcodeproj`。
 2. 在 `AIMeasureDemo` target 的 Signing & Capabilities 中选择开发团队。
 3. 选择已开启开发者模式的 iPhone 并运行。
-4. 首次进入相关模式时允许相机和空间感知权限。
+4. 首次构建时等待 Xcode 自动下载锁定版本的 OpenCV XCFramework。
+5. 首次进入相关模式时允许相机和空间感知权限。
 
-最低系统版本为 iOS 17，项目没有第三方运行时依赖。
+最低系统版本为 iOS 17。OpenCV 静态链接进 App，运行时不需要服务器或额外安装。
 
 ## 测量边界
 
