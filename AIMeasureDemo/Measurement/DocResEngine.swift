@@ -10,7 +10,7 @@ import UIKit
 /// inference code: the restoration network receives BGR image channels followed by
 /// three task-prompt channels. No photograph leaves the device.
 final class DocResEngine: @unchecked Sendable {
-    enum Task: String, CaseIterable, Sendable {
+    enum Task: String, CaseIterable, Hashable, Sendable {
         case dewarping
         case deshadowing
         case appearance

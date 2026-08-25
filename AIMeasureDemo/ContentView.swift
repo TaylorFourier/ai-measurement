@@ -3,6 +3,7 @@ import SwiftUI
 private enum AppTab: Hashable {
     case paper
     case spatial
+    case docRes
 }
 
 struct ContentView: View {
@@ -45,6 +46,14 @@ struct ContentView: View {
                 Label("空间", systemImage: "move.3d")
             }
             .tag(AppTab.spatial)
+
+            NavigationStack {
+                DocResTestView()
+            }
+            .tabItem {
+                Label("DocRes", systemImage: "wand.and.rays")
+            }
+            .tag(AppTab.docRes)
         }
         .tint(.blue)
         .onAppear {
@@ -52,15 +61,21 @@ struct ContentView: View {
                 requestActivation(for: nil)
                 return
             }
-            requestActivation(for: scenePhase == .active ? selectedTab : nil)
+            requestActivation(
+                for: scenePhase == .active ? cameraTab(for: selectedTab) : nil
+            )
         }
         .onChange(of: selectedTab) { _, newTab in
             guard automaticCameraActivation else { return }
-            requestActivation(for: scenePhase == .active ? newTab : nil)
+            requestActivation(
+                for: scenePhase == .active ? cameraTab(for: newTab) : nil
+            )
         }
         .onChange(of: scenePhase) { _, newPhase in
             guard automaticCameraActivation else { return }
-            requestActivation(for: newPhase == .active ? selectedTab : nil)
+            requestActivation(
+                for: newPhase == .active ? cameraTab(for: selectedTab) : nil
+            )
         }
         .onDisappear {
             requestActivation(for: nil)
@@ -72,6 +87,10 @@ struct ContentView: View {
             get: { activeCameraTab == tab },
             set: { _ in }
         )
+    }
+
+    private func cameraTab(for tab: AppTab) -> AppTab? {
+        tab == .docRes ? nil : tab
     }
 
     /// Revokes every old start immediately, waits for AVFoundation to complete
