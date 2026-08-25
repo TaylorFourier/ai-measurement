@@ -14,6 +14,7 @@ final class MeasurementModel: ObservableObject {
     @Published private(set) var pointB: CGPoint?
     @Published private(set) var automaticLines: [DetectedLineSegment] = []
     @Published private(set) var automaticCircles: [DetectedCircle] = []
+    @Published private(set) var automaticPolygons: [DetectedPolygon] = []
     @Published private(set) var currentPaperSizeMM: CGSize
 
     /// Denominator N in the drawing scale `1:N`.
@@ -129,15 +130,18 @@ final class MeasurementModel: ObservableObject {
 
     func setAutomaticMeasurements(
         lines: [DetectedLineSegment],
-        circles: [DetectedCircle]
+        circles: [DetectedCircle],
+        polygons: [DetectedPolygon]
     ) {
         automaticLines = lines
         automaticCircles = circles
+        automaticPolygons = polygons
     }
 
     func clearAutomaticMeasurements() {
         automaticLines = []
         automaticCircles = []
+        automaticPolygons = []
     }
 
     func updatePaperSize(_ size: CGSize) {

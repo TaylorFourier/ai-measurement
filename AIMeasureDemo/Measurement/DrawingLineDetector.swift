@@ -10,6 +10,9 @@ struct DetectedLineSegment: Identifiable, Equatable, Sendable {
     let start: CGPoint
     let end: CGPoint
     let paperLengthMM: Double
+    let confidence: Double
+    let supportRatio: Double
+    let fitRMSErrorMM: Double
 
     var midpoint: CGPoint {
         CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
@@ -22,12 +25,27 @@ struct DetectedCircle: Identifiable, Equatable, Sendable {
     let radiusX: CGFloat
     let radiusY: CGFloat
     let diameterMM: Double
+    let confidence: Double
+    let angularCoverage: Double
+    let fitRMSErrorMM: Double
+    let startAngleRadians: Double
+    let endAngleRadians: Double
+    let isCompleteCircle: Bool
 
     var circumferenceMM: Double { .pi * diameterMM }
 }
 
+struct DetectedPolygon: Identifiable, Equatable, Sendable {
+    let id: Int
+    let points: [CGPoint]
+    let perimeterMM: Double
+    let areaMM2: Double
+    let confidence: Double
+}
+
 final class DrawingLineDetector {
     enum StraightLineBackend: String, Sendable {
+        case hybrid
         case legacyRaster
         case mlsdTiny
     }
@@ -52,7 +70,7 @@ final class DrawingLineDetector {
         var minimumTextHeight: Float = 0.008
         var rulerMinimumTickCount = 8
         var rulerSearchStartFraction: CGFloat = 0.68
-        var straightLineBackend: StraightLineBackend = .mlsdTiny
+        var straightLineBackend: StraightLineBackend = .hybrid
 
         static let `default` = Configuration()
     }
@@ -60,6 +78,7 @@ final class DrawingLineDetector {
     struct DetectionResult: Sendable {
         let lines: [DetectedLineSegment]
         let circles: [DetectedCircle]
+        let polygons: [DetectedPolygon]
         let ignoredTextRegionCount: Int
         let excludedScaleRulerCount: Int
         let processingDuration: TimeInterval
@@ -97,6 +116,26 @@ final class DrawingLineDetector {
         var center: CGPoint
         var radius: Double
         var circularity: Double
+        var angularCoverage: Double
+        var fitRMSErrorMM: Double
+        var confidence: Double
+        var startAngleRadians: Double
+        var endAngleRadians: Double
+        var isCompleteCircle: Bool
+    }
+
+    private struct PhysicalPolygon {
+        var points: [CGPoint]
+        var perimeter: Double
+        var area: Double
+        var confidence: Double
+    }
+
+    private struct LineEvidence {
+        var segment: PhysicalSegment
+        var confidence: Double
+        var supportRatio: Double
+        var fitRMSErrorMM: Double
     }
 
     private struct PhysicalMaskRegion {
@@ -176,6 +215,8 @@ final class DrawingLineDetector {
         unmaskedRulerCandidates.reserveCapacity(500)
         var circleCandidates: [PhysicalCircle] = []
         circleCandidates.reserveCapacity(12)
+        var polygonCandidates: [PhysicalPolygon] = []
+        polygonCandidates.reserveCapacity(24)
         var sampledContours: [[CGPoint]] = []
         sampledContours.reserveCapacity(80)
 
@@ -198,16 +239,24 @@ final class DrawingLineDetector {
             }
 
             var polygonSegments: [PhysicalSegment] = []
+            var orderedPolygonPoints: [CGPoint] = []
             if let polygon = try? contour.polygonApproximation(
                 epsilon: configuration.simplificationEpsilon
             ) {
                 let points = polygon.normalizedPoints
                 if points.count >= 2 {
                     polygonSegments.reserveCapacity(points.count)
+                    orderedPolygonPoints.reserveCapacity(points.count)
                     for pointIndex in 0..<points.count {
                         let nextIndex = pointIndex + 1 == points.count ? 0 : pointIndex + 1
                         let first = points[pointIndex]
                         let second = points[nextIndex]
+                        orderedPolygonPoints.append(
+                            CGPoint(
+                                x: CGFloat(first.x) * paperSizeMM.width,
+                                y: (1 - CGFloat(first.y)) * paperSizeMM.height
+                            )
+                        )
                         let physical = PhysicalSegment(
                             start: CGPoint(
                                 x: CGFloat(first.x) * paperSizeMM.width,
@@ -241,6 +290,13 @@ final class DrawingLineDetector {
                 continue
             }
 
+            if let polygon = fittedPolygon(
+                from: orderedPolygonPoints,
+                paperSizeMM: paperSizeMM
+            ) {
+                polygonCandidates.append(polygon)
+            }
+
             for canonical in polygonSegments {
                 if !isTextSegment(canonical, textRegions: textRegions) {
                     candidates.append(canonical)
@@ -249,8 +305,75 @@ final class DrawingLineDetector {
         }
 
         let contourCandidates = candidates
+        var lineEvidence: [LineEvidence] = []
         var usesChromaticGeometry = false
         switch configuration.straightLineBackend {
+        case .hybrid:
+            let neuralCandidates = (try? MLSDLineDetector().detect(in: cgImage)) ?? []
+            let neuralPhysical = neuralCandidates.compactMap { candidate -> PhysicalSegment? in
+                let segment = PhysicalSegment(
+                    start: CGPoint(
+                        x: candidate.start.x * paperSizeMM.width,
+                        y: candidate.start.y * paperSizeMM.height
+                    ),
+                    end: CGPoint(
+                        x: candidate.end.x * paperSizeMM.width,
+                        y: candidate.end.y * paperSizeMM.height
+                    )
+                ).canonicalized
+                guard segment.length >= fragmentMinimum,
+                      !isTextSegment(segment, textRegions: textRegions) else { return nil }
+                return segment
+            }
+            let seeds: [[NSNumber]] = neuralCandidates.map { candidate in
+                [
+                    NSNumber(value: Double(candidate.start.x)),
+                    NSNumber(value: Double(candidate.start.y)),
+                    NSNumber(value: Double(candidate.end.x)),
+                    NSNumber(value: Double(candidate.end.y))
+                ]
+            }
+            let refined = OpenCVDocumentScanner.detectLineSegments(
+                in: image,
+                seedSegments: seeds
+            )
+            let averagePixelsPerMM = (
+                Double(cgImage.width) / Double(paperSizeMM.width)
+                    + Double(cgImage.height) / Double(paperSizeMM.height)
+            ) / 2
+            lineEvidence = refined.compactMap { result in
+                let segment = PhysicalSegment(
+                    start: CGPoint(
+                        x: result.startX * paperSizeMM.width,
+                        y: result.startY * paperSizeMM.height
+                    ),
+                    end: CGPoint(
+                        x: result.endX * paperSizeMM.width,
+                        y: result.endY * paperSizeMM.height
+                    )
+                ).canonicalized
+                guard segment.length >= fragmentMinimum,
+                      !isTextSegment(segment, textRegions: textRegions) else { return nil }
+                return LineEvidence(
+                    segment: segment,
+                    confidence: Double(result.confidence),
+                    supportRatio: Double(result.supportRatio),
+                    fitRMSErrorMM: Double(result.rmsErrorPixels) / max(averagePixelsPerMM, 0.001)
+                )
+            }
+            // Preserve M-LSD topology through grouping. Even a sub-millimetre endpoint
+            // shift can change which nearby stroke edges merge. OpenCV snapping is
+            // therefore applied only after grouping, immediately before measurement.
+            candidates = neuralPhysical
+            if candidates.isEmpty {
+                candidates = lineEvidence
+                    .filter { $0.confidence >= 0.62 && $0.supportRatio >= 0.58 }
+                    .map(\.segment)
+            }
+            if candidates.isEmpty {
+                candidates = contourCandidates
+            }
+
         case .mlsdTiny:
             // M-LSD produces whole endpoint pairs directly instead of turning each
             // contour edge or Hough peak into a measurement. This removes the least
@@ -374,6 +497,7 @@ final class DrawingLineDetector {
             )
         }
         let physicalCircles = deduplicatedCircles(circleCandidates)
+        let physicalPolygons = deduplicatedPolygons(polygonCandidates)
         candidates.removeAll { segment in
             isLikelyArcFragment(segment, circles: physicalCircles)
         }
@@ -390,7 +514,7 @@ final class DrawingLineDetector {
             }
         }
 
-        guard !candidates.isEmpty || !physicalCircles.isEmpty else {
+        guard !candidates.isEmpty || !physicalCircles.isEmpty || !physicalPolygons.isEmpty else {
             throw DetectionError.contourDetectionFailed
         }
 
@@ -400,15 +524,34 @@ final class DrawingLineDetector {
         let prioritizedCandidates = candidates
             .sorted { $0.length > $1.length }
             .prefix(max(1, configuration.maximumCandidateCount))
-        let merged = deduplicatedParallelSegments(
+        let declaredDimensions = declaredLinearDimensions(in: textRegions)
+        let primaryLines = Array(deduplicatedParallelSegments(
             mergeCollinearSegments(Array(prioritizedCandidates))
         )
             .filter { $0.length >= adaptiveMinimum }
             .filter { !isLikelyPageFrame($0, paperSizeMM: paperSizeMM) }
             .sorted { $0.length > $1.length }
-            .prefix(max(1, configuration.maximumResultCount))
+            .prefix(max(1, configuration.maximumResultCount)))
+        var merged = primaryLines
+        if configuration.straightLineBackend == .hybrid {
+            let supplements = conservativeSupplementalLines(
+                from: lineEvidence,
+                primaryLines: primaryLines,
+                contourSegments: contourCandidates,
+                circles: physicalCircles,
+                rulerRegions: scaleRulerRegions,
+                declaredDimensions: declaredDimensions,
+                paperSizeMM: paperSizeMM,
+                minimumLengthMM: adaptiveMinimum,
+                maximumCount: min(
+                    4,
+                    max(0, min(configuration.maximumResultCount, 12) - primaryLines.count)
+                )
+            )
+            merged.append(contentsOf: supplements)
+            merged.sort { $0.length > $1.length }
+        }
 
-        let declaredDimensions = declaredLinearDimensions(in: textRegions)
         let metricScale = usesChromaticGeometry
             ? drawingMetricScale(
                 declaredDimensions: declaredDimensions,
@@ -417,23 +560,32 @@ final class DrawingLineDetector {
             : 1
 
         let lines = merged.enumerated().map { index, line in
-            let calibratedLength = line.length * metricScale
+            let measuredLine = finalRefinement(for: line, evidence: lineEvidence)
+            let calibratedLength = measuredLine.length * metricScale
             let declaredLength = matchingDeclaredDimension(
-                for: line,
+                for: measuredLine,
                 calibratedLength: calibratedLength,
                 declaredDimensions: declaredDimensions
+            )
+            let quality = lineQuality(
+                for: measuredLine,
+                evidence: lineEvidence,
+                contourSegments: contourCandidates
             )
             return DetectedLineSegment(
                 id: index,
                 start: CGPoint(
-                    x: min(max(line.start.x / paperSizeMM.width, 0), 1),
-                    y: min(max(line.start.y / paperSizeMM.height, 0), 1)
+                    x: min(max(measuredLine.start.x / paperSizeMM.width, 0), 1),
+                    y: min(max(measuredLine.start.y / paperSizeMM.height, 0), 1)
                 ),
                 end: CGPoint(
-                    x: min(max(line.end.x / paperSizeMM.width, 0), 1),
-                    y: min(max(line.end.y / paperSizeMM.height, 0), 1)
+                    x: min(max(measuredLine.end.x / paperSizeMM.width, 0), 1),
+                    y: min(max(measuredLine.end.y / paperSizeMM.height, 0), 1)
                 ),
-                paperLengthMM: declaredLength ?? calibratedLength
+                paperLengthMM: declaredLength ?? calibratedLength,
+                confidence: quality.confidence,
+                supportRatio: quality.supportRatio,
+                fitRMSErrorMM: quality.fitRMSErrorMM
             )
         }
 
@@ -449,13 +601,39 @@ final class DrawingLineDetector {
                     ),
                     radiusX: CGFloat(circle.radius) / paperSizeMM.width,
                     radiusY: CGFloat(circle.radius) / paperSizeMM.height,
-                    diameterMM: circle.radius * 2 * metricScale
+                    diameterMM: circle.radius * 2 * metricScale,
+                    confidence: circle.confidence,
+                    angularCoverage: circle.angularCoverage,
+                    fitRMSErrorMM: circle.fitRMSErrorMM * metricScale,
+                    startAngleRadians: circle.startAngleRadians,
+                    endAngleRadians: circle.endAngleRadians,
+                    isCompleteCircle: circle.isCompleteCircle
+                )
+            }
+
+        let polygons = physicalPolygons
+            .sorted { $0.area > $1.area }
+            .prefix(24)
+            .enumerated()
+            .map { index, polygon in
+                DetectedPolygon(
+                    id: index,
+                    points: polygon.points.map { point in
+                        CGPoint(
+                            x: min(max(point.x / paperSizeMM.width, 0), 1),
+                            y: min(max(point.y / paperSizeMM.height, 0), 1)
+                        )
+                    },
+                    perimeterMM: polygon.perimeter * metricScale,
+                    areaMM2: polygon.area * metricScale * metricScale,
+                    confidence: polygon.confidence
                 )
             }
 
         return DetectionResult(
             lines: lines,
             circles: circles,
+            polygons: Array(polygons),
             ignoredTextRegionCount: textRegions.count,
             excludedScaleRulerCount: scaleRulerRegions.count,
             processingDuration: ProcessInfo.processInfo.systemUptime - startTime
@@ -1385,6 +1563,352 @@ final class DrawingLineDetector {
         ).canonicalized
     }
 
+    private func lineQuality(
+        for line: PhysicalSegment,
+        evidence: [LineEvidence],
+        contourSegments: [PhysicalSegment]
+    ) -> (confidence: Double, supportRatio: Double, fitRMSErrorMM: Double) {
+        guard line.length > 0 else { return (0, 0, .infinity) }
+        let directionX = Double(line.end.x - line.start.x) / line.length
+        let directionY = Double(line.end.y - line.start.y) / line.length
+        let compatible = evidence.filter { item in
+            let candidate = item.segment
+            guard candidate.length > 0 else { return false }
+            let candidateX = Double(candidate.end.x - candidate.start.x) / candidate.length
+            let candidateY = Double(candidate.end.y - candidate.start.y) / candidate.length
+            guard abs(directionX * candidateX + directionY * candidateY)
+                >= cos(5 * .pi / 180) else { return false }
+            let midpoint = CGPoint(
+                x: (candidate.start.x + candidate.end.x) / 2,
+                y: (candidate.start.y + candidate.end.y) / 2
+            )
+            guard distance(midpoint, toInfiniteLine: line)
+                <= max(2.2, configuration.maximumCollinearOffsetMM * 1.4) else { return false }
+            func projection(_ point: CGPoint) -> Double {
+                Double(point.x - line.start.x) * directionX
+                    + Double(point.y - line.start.y) * directionY
+            }
+            let range = [projection(candidate.start), projection(candidate.end)].sorted()
+            let overlap = max(0, min(line.length, range[1]) - max(0, range[0]))
+            return overlap >= min(6, candidate.length * 0.28)
+        }
+        let contourRatio = min(
+            1,
+            contourSupportLength(for: line, contourSegments: contourSegments)
+                / max(line.length, 0.001)
+        )
+        let nativeSupport = compatible.map(\.supportRatio).max() ?? 0
+        let support = max(contourRatio, nativeSupport)
+        let nativeConfidence = compatible.map(\.confidence).max() ?? 0
+        let fitError = compatible.map(\.fitRMSErrorMM).min() ?? 1.8
+        let errorScore = exp(-fitError / 1.4)
+        let confidence: Double
+        if compatible.isEmpty {
+            confidence = 0.30 + support * 0.52 + errorScore * 0.08
+        } else {
+            confidence = nativeConfidence * 0.58 + support * 0.30 + errorScore * 0.12
+        }
+        return (
+            min(max(confidence, 0.05), 0.99),
+            min(max(support, 0), 1),
+            fitError
+        )
+    }
+
+    private func conservativeSupplementalLines(
+        from evidence: [LineEvidence],
+        primaryLines: [PhysicalSegment],
+        contourSegments: [PhysicalSegment],
+        circles: [PhysicalCircle],
+        rulerRegions: [PhysicalMaskRegion],
+        declaredDimensions: [DeclaredDimension],
+        paperSizeMM: CGSize,
+        minimumLengthMM: Double,
+        maximumCount: Int
+    ) -> [PhysicalSegment] {
+        guard maximumCount > 0 else { return [] }
+        let expandedEvidence = evidence.map { item in
+            var expanded = item
+            expanded.segment = contourExtendedSegment(
+                item.segment,
+                contourSegments: contourSegments
+            )
+            return expanded
+        }
+        let ranked = expandedEvidence
+            .filter { item in
+                let segment = item.segment
+                guard segment.length >= minimumLengthMM,
+                      item.confidence >= 0.78,
+                      item.supportRatio >= 0.72,
+                      item.fitRMSErrorMM <= 1.4,
+                      !isLikelyPageFrame(segment, paperSizeMM: paperSizeMM),
+                      !isLikelyArcFragment(segment, circles: circles),
+                      !rulerRegions.contains(where: {
+                          segmentMostlyInside(segment, rect: $0.rect)
+                      }),
+                      !primaryLines.contains(where: {
+                          isEquivalentMeasuredSpan(segment, $0)
+                      }) else {
+                    return false
+                }
+                let contourRatio = contourSupportLength(
+                    for: segment,
+                    contourSegments: contourSegments
+                ) / max(segment.length, 0.001)
+                return max(item.supportRatio, contourRatio) >= 0.72
+            }
+            .sorted { first, second in
+                let firstScore = first.confidence * 0.55
+                    + first.supportRatio * 0.35
+                    + min(1, first.segment.length / 100) * 0.10
+                    + declaredDimensionPriority(
+                        for: first.segment.length,
+                        declaredDimensions: declaredDimensions
+                    )
+                let secondScore = second.confidence * 0.55
+                    + second.supportRatio * 0.35
+                    + min(1, second.segment.length / 100) * 0.10
+                    + declaredDimensionPriority(
+                        for: second.segment.length,
+                        declaredDimensions: declaredDimensions
+                    )
+                return firstScore > secondScore
+            }
+
+        var selected: [PhysicalSegment] = []
+        selected.reserveCapacity(maximumCount)
+        for item in ranked {
+            if selected.contains(where: { isEquivalentMeasuredSpan(item.segment, $0) }) {
+                continue
+            }
+            selected.append(item.segment)
+            if selected.count == maximumCount { break }
+        }
+        return selected
+    }
+
+    private func declaredDimensionPriority(
+        for length: Double,
+        declaredDimensions: [DeclaredDimension]
+    ) -> Double {
+        let closestRelativeError = declaredDimensions
+            .map { abs(length - $0.valueMM) / max($0.valueMM, 0.001) }
+            .min() ?? .infinity
+        guard closestRelativeError <= 0.12 else { return 0 }
+        return 0.32 * (1 - closestRelativeError / 0.12)
+    }
+
+    private func contourExtendedSegment(
+        _ segment: PhysicalSegment,
+        contourSegments: [PhysicalSegment]
+    ) -> PhysicalSegment {
+        guard segment.length > 0 else { return segment }
+        let directionX = Double(segment.end.x - segment.start.x) / segment.length
+        let directionY = Double(segment.end.y - segment.start.y) / segment.length
+        var lower = 0.0
+        var upper = segment.length
+        let maximumExtension = min(18, max(4, segment.length * 0.14))
+
+        func projection(_ point: CGPoint) -> Double {
+            Double(point.x - segment.start.x) * directionX
+                + Double(point.y - segment.start.y) * directionY
+        }
+
+        for contour in contourSegments where contour.length >= 3 {
+            let contourX = Double(contour.end.x - contour.start.x) / contour.length
+            let contourY = Double(contour.end.y - contour.start.y) / contour.length
+            guard abs(directionX * contourX + directionY * contourY)
+                    >= cos(4 * .pi / 180) else { continue }
+            let midpoint = CGPoint(
+                x: (contour.start.x + contour.end.x) / 2,
+                y: (contour.start.y + contour.end.y) / 2
+            )
+            guard distance(midpoint, toInfiniteLine: segment) <= 2.6 else { continue }
+            let projections = [projection(contour.start), projection(contour.end)].sorted()
+            let overlaps = min(segment.length, projections[1]) - max(0, projections[0])
+            guard overlaps >= min(3, contour.length * 0.20) else { continue }
+            lower = min(lower, max(-maximumExtension, projections[0]))
+            upper = max(upper, min(segment.length + maximumExtension, projections[1]))
+        }
+        guard upper - lower <= segment.length + maximumExtension * 1.65 else {
+            return segment
+        }
+        return PhysicalSegment(
+            start: CGPoint(
+                x: segment.start.x + CGFloat(lower * directionX),
+                y: segment.start.y + CGFloat(lower * directionY)
+            ),
+            end: CGPoint(
+                x: segment.start.x + CGFloat(upper * directionX),
+                y: segment.start.y + CGFloat(upper * directionY)
+            )
+        ).canonicalized
+    }
+
+    private func isEquivalentMeasuredSpan(
+        _ first: PhysicalSegment,
+        _ second: PhysicalSegment
+    ) -> Bool {
+        guard hasStrongOverlap(first, second) else { return false }
+        return min(first.length, second.length) / max(first.length, second.length) >= 0.96
+    }
+
+    private func hasStrongOverlap(_ first: PhysicalSegment, _ second: PhysicalSegment) -> Bool {
+        guard first.length > 0, second.length > 0 else { return false }
+        let firstX = Double(first.end.x - first.start.x) / first.length
+        let firstY = Double(first.end.y - first.start.y) / first.length
+        let secondX = Double(second.end.x - second.start.x) / second.length
+        let secondY = Double(second.end.y - second.start.y) / second.length
+        guard abs(firstX * secondX + firstY * secondY) >= cos(3 * .pi / 180) else {
+            return false
+        }
+        let secondMidpoint = CGPoint(
+            x: (second.start.x + second.end.x) / 2,
+            y: (second.start.y + second.end.y) / 2
+        )
+        guard distance(secondMidpoint, toInfiniteLine: first) <= 2.2 else { return false }
+        func projection(_ point: CGPoint) -> Double {
+            Double(point.x - first.start.x) * firstX
+                + Double(point.y - first.start.y) * firstY
+        }
+        let range = [projection(second.start), projection(second.end)].sorted()
+        let overlap = max(0, min(first.length, range[1]) - max(0, range[0]))
+        return overlap / max(0.001, min(first.length, second.length)) >= 0.82
+    }
+
+    private func isConservativeRefinement(
+        of seed: PhysicalSegment,
+        with candidate: PhysicalSegment
+    ) -> Bool {
+        guard hasStrongOverlap(seed, candidate) else { return false }
+        func pointDistance(_ first: CGPoint, _ second: CGPoint) -> Double {
+            hypot(Double(first.x - second.x), Double(first.y - second.y))
+        }
+        let direct = max(
+            pointDistance(seed.start, candidate.start),
+            pointDistance(seed.end, candidate.end)
+        )
+        let swapped = max(
+            pointDistance(seed.start, candidate.end),
+            pointDistance(seed.end, candidate.start)
+        )
+        let endpointTolerance = min(4, max(1.8, seed.length * 0.025))
+        return min(direct, swapped) <= endpointTolerance
+    }
+
+    private func finalRefinement(
+        for segment: PhysicalSegment,
+        evidence: [LineEvidence]
+    ) -> PhysicalSegment {
+        let refined = evidence
+            .filter { isConservativeRefinement(of: segment, with: $0.segment) }
+            .max(by: { first, second in
+                let firstScore = first.confidence * 0.65 + first.supportRatio * 0.35
+                let secondScore = second.confidence * 0.65 + second.supportRatio * 0.35
+                return firstScore < secondScore
+            })?.segment
+        guard let refined else { return segment }
+        // Reject any fit that changes physical length appreciably. Endpoint fitting is
+        // a sub-pixel correction, never a replacement for the neural segment span.
+        guard abs(refined.length - segment.length) <= 1.2 else { return segment }
+        return refined
+    }
+
+    private func fittedPolygon(
+        from rawPoints: [CGPoint],
+        paperSizeMM: CGSize
+    ) -> PhysicalPolygon? {
+        var points: [CGPoint] = []
+        for point in rawPoints {
+            if let last = points.last,
+               hypot(Double(point.x - last.x), Double(point.y - last.y)) < 0.8 {
+                continue
+            }
+            points.append(point)
+        }
+        if points.count > 2,
+           let first = points.first,
+           let last = points.last,
+           hypot(Double(first.x - last.x), Double(first.y - last.y)) < 0.8 {
+            points.removeLast()
+        }
+        guard (3...12).contains(points.count),
+              let minimumX = points.map(\.x).min(),
+              let maximumX = points.map(\.x).max(),
+              let minimumY = points.map(\.y).min(),
+              let maximumY = points.map(\.y).max() else { return nil }
+
+        let width = Double(maximumX - minimumX)
+        let height = Double(maximumY - minimumY)
+        guard min(width, height) >= 2.5,
+              max(width, height) >= configuration.minimumLengthMM else { return nil }
+        let pageInset = max(2, configuration.pageFrameInsetMM * 0.45)
+        if width >= Double(paperSizeMM.width) - pageInset * 2,
+           height >= Double(paperSizeMM.height) - pageInset * 2 {
+            return nil
+        }
+
+        var twiceArea = 0.0
+        var perimeter = 0.0
+        for index in points.indices {
+            let next = points[(index + 1) % points.count]
+            let point = points[index]
+            twiceArea += Double(point.x * next.y - next.x * point.y)
+            perimeter += hypot(Double(next.x - point.x), Double(next.y - point.y))
+        }
+        let area = abs(twiceArea) / 2
+        let boundingArea = width * height
+        guard area >= 20,
+              perimeter >= configuration.minimumLengthMM * 2,
+              boundingArea > 0 else { return nil }
+        let fillRatio = area / boundingArea
+        guard fillRatio >= 0.28 else { return nil }
+        let compactness = min(1, 4 * .pi * area / max(perimeter * perimeter, 0.001))
+        let confidence = min(
+            0.96,
+            max(0.35, 0.48 + fillRatio * 0.30 + compactness * 0.18)
+        )
+        return PhysicalPolygon(
+            points: points,
+            perimeter: perimeter,
+            area: area,
+            confidence: confidence
+        )
+    }
+
+    private func deduplicatedPolygons(_ input: [PhysicalPolygon]) -> [PhysicalPolygon] {
+        var output: [PhysicalPolygon] = []
+        for candidate in input.sorted(by: { $0.area > $1.area }) {
+            let candidateBox = boundingBox(of: candidate.points)
+            let duplicate = output.contains { existing in
+                let existingBox = boundingBox(of: existing.points)
+                let intersection = candidateBox.intersection(existingBox)
+                guard !intersection.isNull else { return false }
+                let intersectionArea = Double(intersection.width * intersection.height)
+                let smallerArea = max(
+                    0.001,
+                    min(
+                        Double(candidateBox.width * candidateBox.height),
+                        Double(existingBox.width * existingBox.height)
+                    )
+                )
+                return intersectionArea / smallerArea >= 0.82
+                    && abs(candidate.perimeter - existing.perimeter)
+                        <= max(5, existing.perimeter * 0.10)
+            }
+            if !duplicate { output.append(candidate) }
+        }
+        return output
+    }
+
+    private func boundingBox(of points: [CGPoint]) -> CGRect {
+        guard let first = points.first else { return .null }
+        return points.dropFirst().reduce(CGRect(origin: first, size: .zero)) { box, point in
+            box.union(CGRect(origin: point, size: .zero))
+        }
+    }
+
     private func fittedCircle(
         from normalizedPoints: [simd_float2],
         paperSizeMM: CGSize
@@ -1434,7 +1958,18 @@ final class DrawingLineDetector {
         )
         guard radialRMS / radius <= 0.09 else { return nil }
 
-        return PhysicalCircle(center: center, radius: radius, circularity: circularity)
+        let residualScore = exp(-radialRMS / max(0.8, radius * 0.05))
+        return PhysicalCircle(
+            center: center,
+            radius: radius,
+            circularity: circularity,
+            angularCoverage: 1,
+            fitRMSErrorMM: radialRMS,
+            confidence: min(max(circularity * 0.62 + residualScore * 0.38, 0), 0.99),
+            startAngleRadians: 0,
+            endAngleRadians: 2 * .pi,
+            isCompleteCircle: true
+        )
     }
 
     private func robustCircleFits(
@@ -1519,11 +2054,19 @@ final class DrawingLineDetector {
                 let coverage = Double(coveredBins) / 72
                 let score = Double(coveredBins) * 3 + Double(inlierCount) * 0.35 - rms * 8
                 if best == nil || score > best!.score {
+                    let interval = angularInterval(for: occupiedBins)
+                    let residualScore = exp(-rms / max(0.7, tolerance * 0.65))
                     best = ScoredCircle(
                         circle: PhysicalCircle(
                             center: circle.center,
                             radius: circle.radius,
-                            circularity: coverage
+                            circularity: coverage,
+                            angularCoverage: coverage,
+                            fitRMSErrorMM: rms,
+                            confidence: min(max(coverage * 0.62 + residualScore * 0.38, 0), 0.98),
+                            startAngleRadians: interval.start,
+                            endAngleRadians: interval.end,
+                            isCompleteCircle: coverage >= 0.82
                         ),
                         score: score
                     )
@@ -1557,15 +2100,26 @@ final class DrawingLineDetector {
                     occupiedBins[min(71, Int(normalizedAngle / (2 * .pi) * 72))] = true
                 }
                 let coveredBins = occupiedBins.filter { $0 }.count
+                // Partial circular primitives still need broad angular evidence.
+                // Lower coverage confuses the corners of rectangles with large arcs.
                 guard coveredBins >= 40, inlierCount >= 44 else { return nil }
                 let rms = sqrt(squaredError / Double(inlierCount))
                 guard rms <= tolerance * 0.78 else { return nil }
                 let coverage = Double(coveredBins) / 72
+                let interval = angularInterval(for: occupiedBins)
+                let complete = coverage >= 0.82
+                let residualScore = exp(-rms / max(0.7, tolerance * 0.65))
                 return ScoredCircle(
                     circle: PhysicalCircle(
                         center: circle.center,
                         radius: circle.radius,
-                        circularity: coverage
+                        circularity: coverage,
+                        angularCoverage: coverage,
+                        fitRMSErrorMM: rms,
+                        confidence: min(max(coverage * 0.62 + residualScore * 0.38, 0), 0.98),
+                        startAngleRadians: complete ? 0 : interval.start,
+                        endAngleRadians: complete ? 2 * .pi : interval.end,
+                        isCompleteCircle: complete
                     ),
                     score: Double(coveredBins) * 4 + Double(inlierCount) * 0.25 - rms * 10
                 )
@@ -1573,6 +2127,28 @@ final class DrawingLineDetector {
             .sorted { $0.score > $1.score }
             .prefix(max(0, maximumCount))
             .map(\.circle)
+    }
+
+    private func angularInterval(for occupiedBins: [Bool]) -> (start: Double, end: Double) {
+        let occupied = occupiedBins.indices.filter { occupiedBins[$0] }
+        guard let first = occupied.first else { return (0, 0) }
+        guard occupied.count < occupiedBins.count else { return (0, 2 * .pi) }
+        var largestGap = -1
+        var intervalStart = first
+        for position in occupied.indices {
+            let current = occupied[position]
+            let next = occupied[(position + 1) % occupied.count]
+            let cyclicNext = position + 1 == occupied.count ? next + occupiedBins.count : next
+            let gap = cyclicNext - current - 1
+            if gap > largestGap {
+                largestGap = gap
+                intervalStart = next
+            }
+        }
+        let binWidth = 2 * Double.pi / Double(occupiedBins.count)
+        let spanBins = max(1, occupiedBins.count - max(0, largestGap))
+        let start = Double(intervalStart) * binWidth
+        return (start, start + Double(spanBins) * binWidth)
     }
 
     private func circumcircle(
@@ -1620,13 +2196,20 @@ final class DrawingLineDetector {
                     && abs(existing.radius - candidate.radius) <= tolerance
             }) {
                 let existing = circles[index]
+                let stronger = existing.confidence >= candidate.confidence ? existing : candidate
                 circles[index] = PhysicalCircle(
                     center: CGPoint(
                         x: (existing.center.x + candidate.center.x) / 2,
                         y: (existing.center.y + candidate.center.y) / 2
                     ),
                     radius: (existing.radius + candidate.radius) / 2,
-                    circularity: max(existing.circularity, candidate.circularity)
+                    circularity: max(existing.circularity, candidate.circularity),
+                    angularCoverage: max(existing.angularCoverage, candidate.angularCoverage),
+                    fitRMSErrorMM: min(existing.fitRMSErrorMM, candidate.fitRMSErrorMM),
+                    confidence: max(existing.confidence, candidate.confidence),
+                    startAngleRadians: stronger.startAngleRadians,
+                    endAngleRadians: stronger.endAngleRadians,
+                    isCompleteCircle: existing.isCompleteCircle || candidate.isCompleteCircle
                 )
             } else {
                 circles.append(candidate)

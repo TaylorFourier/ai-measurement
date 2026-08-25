@@ -140,6 +140,45 @@ struct MeasurementCanvas: View {
     @ViewBuilder
     private func automaticOverlay(in imageRect: CGRect) -> some View {
         Canvas(rendersAsynchronously: true) { context, _ in
+            for polygon in model.automaticPolygons {
+                guard let first = polygon.points.first else { continue }
+                var path = Path()
+                path.move(to: Self.displayPoint(for: first, in: imageRect))
+                for point in polygon.points.dropFirst() {
+                    path.addLine(to: Self.displayPoint(for: point, in: imageRect))
+                }
+                path.closeSubpath()
+                context.stroke(
+                    path,
+                    with: .color(.green.opacity(0.45 + polygon.confidence * 0.5)),
+                    style: StrokeStyle(lineWidth: 2, lineJoin: .round)
+                )
+
+                let centroid = CGPoint(
+                    x: polygon.points.map(\.x).reduce(0, +) / CGFloat(polygon.points.count),
+                    y: polygon.points.map(\.y).reduce(0, +) / CGFloat(polygon.points.count)
+                )
+                let labelPoint = Self.displayPoint(for: centroid, in: imageRect)
+                let resolvedText = context.resolve(
+                    Text(Self.polygonText(polygon))
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                )
+                let textSize = resolvedText.measure(in: CGSize(width: 180, height: 20))
+                let labelRect = CGRect(
+                    x: labelPoint.x - textSize.width / 2 - 4,
+                    y: labelPoint.y - textSize.height / 2 - 2,
+                    width: textSize.width + 8,
+                    height: textSize.height + 4
+                )
+                context.fill(
+                    Path(roundedRect: labelRect, cornerRadius: labelRect.height / 2),
+                    with: .color(.green.opacity(0.82))
+                )
+                context.draw(resolvedText, at: labelPoint, anchor: .center)
+            }
+
             // Results are ordered by physical length. Preserve the most important
             // labels and hide later labels that would collide, while still drawing
             // every accepted geometry segment.
@@ -161,12 +200,16 @@ struct MeasurementCanvas: View {
                 path.addLine(to: end)
                 context.stroke(
                     path,
-                    with: .color(.cyan.opacity(0.92)),
-                    style: StrokeStyle(lineWidth: 2, lineCap: .round)
+                    with: .color(.cyan.opacity(0.35 + line.confidence * 0.62)),
+                    style: StrokeStyle(
+                        lineWidth: 2,
+                        lineCap: .round,
+                        dash: line.confidence < 0.55 ? [5, 4] : []
+                    )
                 )
 
                 let resolvedText = context.resolve(
-                    Text(Self.lengthText(line.paperLengthMM))
+                    Text(Self.lineText(line))
                         .font(.system(size: 10, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.white)
@@ -198,10 +241,28 @@ struct MeasurementCanvas: View {
                     width: radiusX * 2,
                     height: radiusY * 2
                 )
+                let circlePath: Path
+                if circle.isCompleteCircle {
+                    circlePath = Path(ellipseIn: ellipseRect)
+                } else {
+                    circlePath = Path { path in
+                        path.addArc(
+                            center: center,
+                            radius: (radiusX + radiusY) / 2,
+                            startAngle: .radians(circle.startAngleRadians),
+                            endAngle: .radians(circle.endAngleRadians),
+                            clockwise: false
+                        )
+                    }
+                }
                 context.stroke(
-                    Path(ellipseIn: ellipseRect),
+                    circlePath,
                     with: .color(.purple.opacity(0.92)),
-                    style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                    style: StrokeStyle(
+                        lineWidth: 2.5,
+                        lineCap: .round,
+                        dash: circle.confidence < 0.55 ? [5, 4] : []
+                    )
                 )
 
                 let labelPoint = CGPoint(x: center.x, y: ellipseRect.minY - 13)
@@ -310,11 +371,26 @@ struct MeasurementCanvas: View {
         return String(format: "%.1f mm", millimetres)
     }
 
+    private static func lineText(_ line: DetectedLineSegment) -> String {
+        "\(lengthText(line.paperLengthMM)) · \(Int((line.confidence * 100).rounded()))%"
+    }
+
     private static func circleText(_ circle: DetectedCircle) -> String {
-        String(
-            format: "Ø %.1f mm · 圆周 %.1f mm",
+        let kind = circle.isCompleteCircle ? "圆" : "圆弧"
+        return String(
+            format: "%@ Ø %.1f mm · %.0f%%",
+            kind,
             circle.diameterMM,
-            circle.circumferenceMM
+            circle.confidence * 100
+        )
+    }
+
+    private static func polygonText(_ polygon: DetectedPolygon) -> String {
+        String(
+            format: "%ld边 · 周长 %.1f mm · %.0f%%",
+            polygon.points.count,
+            polygon.perimeterMM,
+            polygon.confidence * 100
         )
     }
 

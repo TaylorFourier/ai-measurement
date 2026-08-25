@@ -199,7 +199,7 @@ struct MeasurementView: View {
             paperSizeCard
 
             if isProcessing {
-                ProgressView("正在扫描页面、校正弯曲并识别图元…")
+                ProgressView("正在扫描页面、校正透视并识别图元…")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -223,13 +223,17 @@ struct MeasurementView: View {
                 }
 
                 if isProcessing {
-                    ProgressView("正在合并断线并拟合圆形…")
+                    ProgressView("正在精修直线并拟合圆弧与多边形…")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 Toggle("显示自动尺寸标注", isOn: $showsAutomaticMeasurements)
                     .font(.subheadline)
-                    .disabled(model.automaticLines.isEmpty && model.automaticCircles.isEmpty)
+                    .disabled(
+                        model.automaticLines.isEmpty
+                            && model.automaticCircles.isEmpty
+                            && model.automaticPolygons.isEmpty
+                    )
 
                 Text("双指缩放，放大后拖动查看。轻点图纸仍可设置手动 A/B 点并拖动微调。")
                     .font(.caption)
@@ -293,8 +297,9 @@ struct MeasurementView: View {
                 title: "自动识别",
                 value: automaticMeasurementSummary,
                 detail: model.automaticLines.isEmpty && model.automaticCircles.isEmpty
-                    ? "未找到满足规则的直线或圆，可继续使用手动标点。"
-                    : "尺寸已直接标在线段旁，可缩放查看。"
+                    && model.automaticPolygons.isEmpty
+                    ? "未找到满足规则的直线、圆弧或多边形，可继续使用手动标点。"
+                    : "尺寸与置信度已标在图元旁，可缩放查看。"
             )
 
             Divider()
@@ -325,7 +330,7 @@ struct MeasurementView: View {
             }
 
             Divider()
-            Text("自动识别会过滤文字小笔画与页面外框、合并共线断点，并把圆作为整体测量。自由曲线、严重遮挡和低清晰度图纸仍应使用手动标点复核。")
+            Text("自动识别会过滤文字小笔画与页面外框、精修真实边缘、合并共线断点，并测量圆弧和多边形。低置信度、严重遮挡和低清晰度结果仍应手动复核。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -398,7 +403,8 @@ struct MeasurementView: View {
                 )
                 model.setAutomaticMeasurements(
                     lines: lineResult.lines,
-                    circles: lineResult.circles
+                    circles: lineResult.circles,
+                    polygons: lineResult.polygons
                 )
                 lineProcessingDuration = lineResult.processingDuration
                 let filteringSummary = [
@@ -409,7 +415,7 @@ struct MeasurementView: View {
                         ? "已单独排除 \(lineResult.excludedScaleRulerCount) 个刻度尺区域"
                         : nil
                 ].compactMap { $0 }.joined(separator: "，")
-                let completionMessage = "完成：已自动识别 \(lineResult.lines.count) 条直线、\(lineResult.circles.count) 个圆"
+                let completionMessage = "完成：已自动识别 \(lineResult.lines.count) 条直线、\(lineResult.circles.count) 个圆/圆弧、\(lineResult.polygons.count) 个多边形"
                     + (filteringSummary.isEmpty ? "" : "；\(filteringSummary)")
                     + (scan.usedOpenCVEnhancement ? "；已用 OpenCV 均衡光照与对比度" : "")
                     + (scan.warnings.isEmpty ? "" : "；\(scan.warnings.joined(separator: "；"))")
@@ -514,7 +520,7 @@ struct MeasurementView: View {
     }
 
     private var automaticMeasurementSummary: String {
-        "\(model.automaticLines.count) 条直线 · \(model.automaticCircles.count) 个圆"
+        "\(model.automaticLines.count) 条直线 · \(model.automaticCircles.count) 个圆弧 · \(model.automaticPolygons.count) 个多边形"
     }
 }
 
