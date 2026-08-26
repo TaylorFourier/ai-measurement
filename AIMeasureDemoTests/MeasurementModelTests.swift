@@ -112,4 +112,98 @@ final class MeasurementModelTests: XCTestCase {
         XCTAssertNil(model.pointB)
         XCTAssertEqual(model.currentPaperSizeMM, CGSize(width: 1_170, height: 476))
     }
+
+    func testGraphCreatesSnapAnchorsAndIsClearedWithAutomaticMeasurements() {
+        let model = MeasurementModel(paperSizeMM: CGSize(width: 210, height: 297))
+        let line = DetectedLineSegment(
+            id: 7,
+            start: CGPoint(x: 0.1, y: 0.2),
+            end: CGPoint(x: 0.8, y: 0.2),
+            paperLengthMM: 147,
+            confidence: 0.9,
+            supportRatio: 0.9,
+            fitRMSErrorMM: 0.2
+        )
+        let graph = EngineeringDrawingSemanticParser().parse(
+            lines: [line],
+            circles: [],
+            polygons: [],
+            textAnnotations: [],
+            paperSizeMM: model.currentPaperSizeMM
+        )
+
+        model.setAutomaticMeasurements(
+            lines: [line],
+            circles: [],
+            polygons: [],
+            graph: graph
+        )
+
+        XCTAssertEqual(model.automaticLines, [line])
+        XCTAssertEqual(model.snapAnchors.count, 2)
+        XCTAssertNotNil(model.drawingGraph)
+
+        model.clearAutomaticMeasurements()
+        XCTAssertTrue(model.snapAnchors.isEmpty)
+        XCTAssertNil(model.drawingGraph)
+    }
+
+    func testModelExposesDeclaredDimensionFromGraphAssociation() throws {
+        let model = MeasurementModel()
+        let line = DetectedLineSegment(
+            id: 10,
+            start: CGPoint(x: 0.2, y: 0.5),
+            end: CGPoint(x: 0.8, y: 0.5),
+            paperLengthMM: 126,
+            confidence: 0.94,
+            supportRatio: 0.9,
+            fitRMSErrorMM: 0.15
+        )
+        let text = EngineeringDrawingTextAnnotation(
+            id: "diameter",
+            text: "Ø50 H7",
+            boundingBox: CGRect(x: 0.46, y: 0.455, width: 0.08, height: 0.03),
+            confidence: 0.96
+        )
+        let arrows = [
+            EngineeringDrawingArrowAnnotation(
+                id: "left",
+                sourcePolygonID: 1,
+                lineSourceID: 10,
+                endpoint: .start,
+                tip: CGPoint(x: 0.2, y: 0.5),
+                direction: CGPoint(x: -1, y: 0),
+                confidence: 0.9,
+                residual: 0.1
+            ),
+            EngineeringDrawingArrowAnnotation(
+                id: "right",
+                sourcePolygonID: 2,
+                lineSourceID: 10,
+                endpoint: .end,
+                tip: CGPoint(x: 0.8, y: 0.5),
+                direction: CGPoint(x: 1, y: 0),
+                confidence: 0.9,
+                residual: 0.1
+            )
+        ]
+        let graph = EngineeringDrawingSemanticParser().parse(
+            lines: [line],
+            circles: [],
+            polygons: [],
+            textAnnotations: [text],
+            arrowAnnotations: arrows,
+            paperSizeMM: model.currentPaperSizeMM
+        )
+
+        model.setAutomaticMeasurements(lines: [line], circles: [], polygons: [], graph: graph)
+
+        let declared = try XCTUnwrap(model.declaredDimension(forLineID: 10))
+        XCTAssertEqual(declared.kind, .diameter)
+        XCTAssertEqual(declared.nominalValue, 50)
+        XCTAssertEqual(declared.fit, "H7")
+        XCTAssertEqual(model.arrowCount, 2)
+        XCTAssertEqual(model.dimensionLineCount, 1)
+        XCTAssertGreaterThan(model.declaredDimensionConfidence(forLineID: 10) ?? 0, 0.75)
+    }
 }

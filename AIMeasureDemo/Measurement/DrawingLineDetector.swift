@@ -79,6 +79,10 @@ final class DrawingLineDetector {
         let lines: [DetectedLineSegment]
         let circles: [DetectedCircle]
         let polygons: [DetectedPolygon]
+        /// Geometry-only endpoint candidates. The semantic graph still exposes
+        /// only arrows corroborated by a complete dimension association.
+        let arrowCandidates: [EngineeringDrawingArrowAnnotation]
+        let graph: EngineeringDrawingGraph
         let ignoredTextRegionCount: Int
         let excludedScaleRulerCount: Int
         let processingDuration: TimeInterval
@@ -141,6 +145,23 @@ final class DrawingLineDetector {
     private struct PhysicalMaskRegion {
         let rect: CGRect
         let text: String
+        let confidence: Double
+        let semanticRect: CGRect?
+        let masksGeometry: Bool
+
+        init(
+            rect: CGRect,
+            text: String,
+            confidence: Double = 0,
+            semanticRect: CGRect? = nil,
+            masksGeometry: Bool = true
+        ) {
+            self.rect = rect
+            self.text = text
+            self.confidence = confidence
+            self.semanticRect = semanticRect
+            self.masksGeometry = masksGeometry
+        }
     }
 
     private struct DeclaredDimension {
@@ -167,13 +188,18 @@ final class DrawingLineDetector {
             paperSizeMM: paperSizeMM,
             configuration: configuration
         )
-        return try await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let detector = DrawingLineDetector(configuration: transfer.configuration)
             let result = try detector.process(transfer.image, paperSizeMM: transfer.paperSizeMM)
             try Task.checkCancellation()
             return result
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     func process(_ image: UIImage, paperSizeMM: CGSize) throws -> DetectionResult {
@@ -217,6 +243,11 @@ final class DrawingLineDetector {
         circleCandidates.reserveCapacity(12)
         var polygonCandidates: [PhysicalPolygon] = []
         polygonCandidates.reserveCapacity(24)
+        // Small endpoint symbols have very different dimensions from displayable
+        // object polygons. Keep them on an independent path so ordinary polygon
+        // thresholds and the UI's largest-24 cap cannot discard arrowheads.
+        var endpointMarkPolygonCandidates: [PhysicalPolygon] = []
+        endpointMarkPolygonCandidates.reserveCapacity(160)
         var sampledContours: [[CGPoint]] = []
         sampledContours.reserveCapacity(80)
 
@@ -280,6 +311,10 @@ final class DrawingLineDetector {
             }
             if physicalSamples.count >= 24, sampledContours.count < 160 {
                 sampledContours.append(physicalSamples)
+            }
+
+            if let endpointMark = fittedEndpointMark(from: orderedPolygonPoints) {
+                endpointMarkPolygonCandidates.append(endpointMark)
             }
 
             if let circle = fittedCircle(
@@ -498,6 +533,18 @@ final class DrawingLineDetector {
         }
         let physicalCircles = deduplicatedCircles(circleCandidates)
         let physicalPolygons = deduplicatedPolygons(polygonCandidates)
+        // Dense drawings can contain thousands of tiny closed contours. Prefer
+        // the smallest endpoint-sized marks and bound the quadratic polygon
+        // deduplication work before the UI-independent arrow pass.
+        let boundedEndpointMarkCandidates = endpointMarkPolygonCandidates
+            .sorted { lhs, rhs in
+                if lhs.area != rhs.area { return lhs.area < rhs.area }
+                return lhs.perimeter < rhs.perimeter
+            }
+            .prefix(640)
+        let physicalEndpointMarkPolygons = deduplicatedPolygons(
+            Array(boundedEndpointMarkCandidates)
+        )
         candidates.removeAll { segment in
             isLikelyArcFragment(segment, circles: physicalCircles)
         }
@@ -560,7 +607,15 @@ final class DrawingLineDetector {
             : 1
 
         let lines = merged.enumerated().map { index, line in
-            let measuredLine = finalRefinement(for: line, evidence: lineEvidence)
+            let evidenceRefined = finalRefinement(for: line, evidence: lineEvidence)
+            // Neural/raster detectors often stop a few pixels inside a stroke. Refit
+            // the accepted span against the original contour evidence so manual snap
+            // anchors land on the visible engineering endpoint, while keeping the
+            // existing bounded-extension and collinearity guards.
+            let measuredLine = contourExtendedSegment(
+                evidenceRefined,
+                contourSegments: contourCandidates
+            )
             let calibratedLength = measuredLine.length * metricScale
             let declaredLength = matchingDeclaredDimension(
                 for: measuredLine,
@@ -630,10 +685,106 @@ final class DrawingLineDetector {
                 )
             }
 
+        let textAnnotations: [EngineeringDrawingTextAnnotation] = textRegions.enumerated().compactMap { index, region in
+            guard !region.text.isEmpty,
+                  let physicalRect = region.semanticRect else { return nil }
+            let normalizedRect = CGRect(
+                x: min(max(physicalRect.minX / paperSizeMM.width, 0), 1),
+                y: min(max(physicalRect.minY / paperSizeMM.height, 0), 1),
+                width: min(max(physicalRect.width / paperSizeMM.width, 0), 1),
+                height: min(max(physicalRect.height / paperSizeMM.height, 0), 1)
+            ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            guard !normalizedRect.isNull,
+                  normalizedRect.width > 0,
+                  normalizedRect.height > 0 else { return nil }
+            return EngineeringDrawingTextAnnotation(
+                id: "text:\(index)",
+                text: region.text,
+                boundingBox: normalizedRect,
+                confidence: region.confidence
+            )
+        }
+        let endpointPoints = lines.flatMap { line -> [CGPoint] in
+            [
+                CGPoint(x: line.start.x * paperSizeMM.width, y: line.start.y * paperSizeMM.height),
+                CGPoint(x: line.end.x * paperSizeMM.width, y: line.end.y * paperSizeMM.height)
+            ]
+        }
+        let localMarkerSegments = deduplicatedParallelSegments(
+            contourCandidates.filter { segment in
+                guard segment.length >= 0.75, segment.length <= 12 else { return false }
+                return endpointPoints.contains { endpoint in
+                    let dx = Double(segment.end.x - segment.start.x)
+                    let dy = Double(segment.end.y - segment.start.y)
+                    let denominator = max(dx * dx + dy * dy, 0.000_001)
+                    let projection = min(1, max(0, (
+                        Double(endpoint.x - segment.start.x) * dx
+                            + Double(endpoint.y - segment.start.y) * dy
+                    ) / denominator))
+                    let closest = CGPoint(
+                        x: segment.start.x + CGFloat(projection) * (segment.end.x - segment.start.x),
+                        y: segment.start.y + CGFloat(projection) * (segment.end.y - segment.start.y)
+                    )
+                    return hypot(Double(endpoint.x - closest.x), Double(endpoint.y - closest.y)) <= 3.0
+                }
+            }
+        ).prefix(480)
+        let markerStrokes = localMarkerSegments.enumerated().map { index, segment in
+            EngineeringDrawingStrokeEvidence(
+                id: "contour-stroke:\(index)",
+                start: CGPoint(
+                    x: min(max(segment.start.x / paperSizeMM.width, 0), 1),
+                    y: min(max(segment.start.y / paperSizeMM.height, 0), 1)
+                ),
+                end: CGPoint(
+                    x: min(max(segment.end.x / paperSizeMM.width, 0), 1),
+                    y: min(max(segment.end.y / paperSizeMM.height, 0), 1)
+                ),
+                confidence: 0.82
+            )
+        }
+        let markerPolygons = physicalEndpointMarkPolygons
+            .sorted { lhs, rhs in
+                if lhs.area != rhs.area { return lhs.area < rhs.area }
+                return lhs.perimeter < rhs.perimeter
+            }
+            .prefix(320)
+            .enumerated()
+            .map { index, polygon in
+                DetectedPolygon(
+                    id: -(index + 1),
+                    points: polygon.points.map { point in
+                        CGPoint(
+                            x: min(max(point.x / paperSizeMM.width, 0), 1),
+                            y: min(max(point.y / paperSizeMM.height, 0), 1)
+                        )
+                    },
+                    perimeterMM: polygon.perimeter,
+                    areaMM2: polygon.area,
+                    confidence: polygon.confidence
+                )
+            }
+        let arrowAnnotations = EngineeringDrawingArrowDetector().detect(
+            lines: lines,
+            polygons: markerPolygons,
+            strokes: markerStrokes,
+            paperSizeMM: paperSizeMM
+        )
+        let graph = EngineeringDrawingSemanticParser().parse(
+            lines: lines,
+            circles: circles,
+            polygons: Array(polygons),
+            textAnnotations: textAnnotations,
+            arrowAnnotations: arrowAnnotations,
+            paperSizeMM: paperSizeMM
+        )
+
         return DetectionResult(
             lines: lines,
             circles: circles,
             polygons: Array(polygons),
+            arrowCandidates: arrowAnnotations,
+            graph: graph,
             ignoredTextRegionCount: textRegions.count,
             excludedScaleRulerCount: scaleRulerRegions.count,
             processingDuration: ProcessInfo.processInfo.systemUptime - startTime
@@ -659,21 +810,35 @@ final class DrawingLineDetector {
             let alphanumericCount = candidate.string.unicodeScalars.reduce(into: 0) {
                 if CharacterSet.alphanumerics.contains($1) { $0 += 1 }
             }
+            let containsDigit = candidate.string.unicodeScalars.contains {
+                CharacterSet.decimalDigits.contains($0)
+            }
             // A lone low-contrast stroke is sometimes OCR'd as “I” or “1”. Requiring
-            // two semantic characters keeps titles/dimension labels while preventing
-            // OCR itself from erasing a real measurement line.
-            guard alphanumericCount >= 2 else { return nil }
+            // two characters for geometry masking prevents OCR itself from erasing a
+            // real line. A high-confidence single digit is still retained for the
+            // semantic graph, where topology must corroborate it as a dimension.
+            let isSingleDigitSemanticCandidate = alphanumericCount == 1
+                && containsDigit
+                && candidate.confidence >= 0.72
+            guard alphanumericCount >= 2 || isSingleDigitSemanticCandidate else { return nil }
             let box = observation.boundingBox
-            let rect = CGRect(
+            let semanticRect = CGRect(
                 x: box.minX * paperSizeMM.width,
                 y: (1 - box.maxY) * paperSizeMM.height,
                 width: box.width * paperSizeMM.width,
                 height: box.height * paperSizeMM.height
-            ).insetBy(dx: -padding, dy: -padding)
+            )
+            let rect = semanticRect.insetBy(dx: -padding, dy: -padding)
             guard rect.width > 0,
                   rect.height > 0,
                   rect.height < paperSizeMM.height * 0.14 else { return nil }
-            return PhysicalMaskRegion(rect: rect, text: candidate.string)
+            return PhysicalMaskRegion(
+                rect: rect,
+                text: candidate.string,
+                confidence: Double(candidate.confidence),
+                semanticRect: semanticRect,
+                masksGeometry: alphanumericCount >= 2
+            )
         }
     }
 
@@ -810,7 +975,7 @@ final class DrawingLineDetector {
         guard drewImage else { return [] }
 
         var textMask = Array(repeating: false, count: width * height)
-        for region in textRegions {
+        for region in textRegions where region.masksGeometry {
             let minimumX = max(0, Int((region.rect.minX / paperSizeMM.width * CGFloat(width)).rounded(.down)))
             let maximumX = min(width - 1, Int((region.rect.maxX / paperSizeMM.width * CGFloat(width)).rounded(.up)))
             let minimumY = max(0, Int((region.rect.minY / paperSizeMM.height * CGFloat(height)).rounded(.down)))
@@ -1045,9 +1210,10 @@ final class DrawingLineDetector {
         _ points: [CGPoint],
         textRegions: [PhysicalMaskRegion]
     ) -> Bool {
-        guard !textRegions.isEmpty, !points.isEmpty else { return false }
+        let masks = textRegions.filter(\.masksGeometry)
+        guard !masks.isEmpty, !points.isEmpty else { return false }
         let insideCount = points.reduce(into: 0) { count, point in
-            if textRegions.contains(where: { $0.rect.contains(point) }) {
+            if masks.contains(where: { $0.rect.contains(point) }) {
                 count += 1
             }
         }
@@ -1121,6 +1287,7 @@ final class DrawingLineDetector {
         textRegions: [PhysicalMaskRegion]
     ) -> Bool {
         textRegions.contains { region in
+            guard region.masksGeometry else { return false }
             if region.rect.contains(segment.start), region.rect.contains(segment.end) {
                 return true
             }
@@ -1869,6 +2036,54 @@ final class DrawingLineDetector {
             0.96,
             max(0.35, 0.48 + fillRatio * 0.30 + compactness * 0.18)
         )
+        return PhysicalPolygon(
+            points: points,
+            perimeter: perimeter,
+            area: area,
+            confidence: confidence
+        )
+    }
+
+    private func fittedEndpointMark(from rawPoints: [CGPoint]) -> PhysicalPolygon? {
+        var points: [CGPoint] = []
+        for point in rawPoints where point.x.isFinite && point.y.isFinite {
+            if let last = points.last,
+               hypot(Double(point.x - last.x), Double(point.y - last.y)) < 0.12 {
+                continue
+            }
+            points.append(point)
+        }
+        if points.count > 2,
+           let first = points.first,
+           let last = points.last,
+           hypot(Double(first.x - last.x), Double(first.y - last.y)) < 0.12 {
+            points.removeLast()
+        }
+        guard (3...20).contains(points.count),
+              let minimumX = points.map(\.x).min(),
+              let maximumX = points.map(\.x).max(),
+              let minimumY = points.map(\.y).min(),
+              let maximumY = points.map(\.y).max() else { return nil }
+        let width = Double(maximumX - minimumX)
+        let height = Double(maximumY - minimumY)
+        guard min(width, height) >= 0.18,
+              max(width, height) >= 0.75,
+              max(width, height) <= 12 else { return nil }
+
+        var twiceArea = 0.0
+        var perimeter = 0.0
+        for index in points.indices {
+            let next = points[(index + 1) % points.count]
+            let point = points[index]
+            twiceArea += Double(point.x * next.y - next.x * point.y)
+            perimeter += hypot(Double(next.x - point.x), Double(next.y - point.y))
+        }
+        let area = abs(twiceArea) / 2
+        guard perimeter >= 1.5,
+              perimeter <= 40,
+              area >= 0.025,
+              area <= 48 else { return nil }
+        let confidence = points.count <= 4 ? 0.86 : 0.78
         return PhysicalPolygon(
             points: points,
             perimeter: perimeter,

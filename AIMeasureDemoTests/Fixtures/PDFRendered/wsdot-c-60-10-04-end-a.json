@@ -1,0 +1,85 @@
+{
+  "fixtureVersion": 1,
+  "source": {
+    "pdf": "WSDOT-C-60.10-04.pdf",
+    "page": 1,
+    "renderDPI": 180,
+    "cropPixels": { "x": 0, "y": 300, "width": 820, "height": 860 },
+    "image": "wsdot-c-60-10-04-end-a.png",
+    "sha256": "d3690658a7dab3927f1c5024fe80ca88f522228d2a586bee29e52dad3b5545f1",
+    "pixelSHA256": "bb21d580239c2d296a62fb177e21de067173063bced6c0b81e2a483d4f97f0bb",
+    "pixelWidth": 820,
+    "pixelHeight": 860
+  },
+  "paperSizeMM": { "width": 115.711111, "height": 121.355556 },
+  "lines": [
+    {
+      "id": 24,
+      "start": { "x": 0.163, "y": 0.849 },
+      "end": { "x": 0.493, "y": 0.849 },
+      "paperLengthMM": 38.184667,
+      "confidence": 0.95,
+      "supportRatio": 0.94,
+      "fitRMSErrorMM": 0.12
+    },
+    {
+      "id": 25,
+      "start": { "x": 0.163, "y": 0.790 },
+      "end": { "x": 0.163, "y": 0.885 },
+      "paperLengthMM": 11.528778,
+      "confidence": 0.93,
+      "supportRatio": 0.91,
+      "fitRMSErrorMM": 0.14
+    },
+    {
+      "id": 26,
+      "start": { "x": 0.493, "y": 0.790 },
+      "end": { "x": 0.493, "y": 0.885 },
+      "paperLengthMM": 11.528778,
+      "confidence": 0.93,
+      "supportRatio": 0.91,
+      "fitRMSErrorMM": 0.14
+    }
+  ],
+  "markerPolygons": [
+    {
+      "id": 101,
+      "points": [
+        { "x": 0.163, "y": 0.849 },
+        { "x": 0.185, "y": 0.845 },
+        { "x": 0.185, "y": 0.853 }
+      ],
+      "perimeterMM": 6.2,
+      "areaMM2": 1.3,
+      "confidence": 0.94
+    },
+    {
+      "id": 102,
+      "points": [
+        { "x": 0.493, "y": 0.849 },
+        { "x": 0.471, "y": 0.845 },
+        { "x": 0.471, "y": 0.853 }
+      ],
+      "perimeterMM": 6.2,
+      "areaMM2": 1.3,
+      "confidence": 0.94
+    }
+  ],
+  "strokes": [],
+  "texts": [
+    {
+      "id": "text:24in",
+      "text": "24\"",
+      "boundingBox": { "x": 0.303, "y": 0.811, "width": 0.055, "height": 0.026 },
+      "confidence": 0.98
+    }
+  ],
+  "expected": {
+    "dimensionLineSourceID": 24,
+    "extensionLineSourceIDs": [25, 26],
+    "textID": "text:24in",
+    "nominalValue": 24,
+    "unit": "in",
+    "arrowKinds": ["closedTriangle", "closedTriangle"]
+  }
+}

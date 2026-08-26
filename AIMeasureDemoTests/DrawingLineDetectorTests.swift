@@ -203,12 +203,97 @@ final class DrawingLineDetectorTests: XCTestCase {
         let result = try DrawingLineDetector().process(image, paperSizeMM: paperSize)
 
         XCTAssertGreaterThan(result.ignoredTextRegionCount, 0)
-        XCTAssertTrue(result.lines.contains { abs($0.paperLengthMM - 138.6) < 5 })
+        XCTAssertTrue(
+            result.lines.contains { abs($0.paperLengthMM - 138.6) < 5 },
+            "缺少应保留的 138.6 mm 尺寸线：\(result.lines)"
+        )
         XCTAssertFalse(
             result.lines.contains { line in
                 line.start.y < 0.12 && line.end.y < 0.12
             },
             "标题中的字母笔画不应作为测量线：\(result.lines)"
+        )
+    }
+
+    func testSmallArrowheadsReachSemanticGraphThroughProductionPipeline() throws {
+        let imageSize = CGSize(width: 1_000, height: 1_400)
+        let paperSize = CGSize(width: 210, height: 297)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: imageSize, format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: imageSize))
+            let graphics = context.cgContext
+            graphics.setStrokeColor(UIColor.black.cgColor)
+            graphics.setFillColor(UIColor.black.cgColor)
+            graphics.setLineWidth(3)
+            graphics.move(to: CGPoint(x: 200, y: 700))
+            graphics.addLine(to: CGPoint(x: 800, y: 700))
+            graphics.strokePath()
+
+            graphics.move(to: CGPoint(x: 200, y: 700))
+            graphics.addLine(to: CGPoint(x: 225, y: 688))
+            graphics.addLine(to: CGPoint(x: 225, y: 712))
+            graphics.closePath()
+            graphics.fillPath()
+            graphics.move(to: CGPoint(x: 800, y: 700))
+            graphics.addLine(to: CGPoint(x: 775, y: 688))
+            graphics.addLine(to: CGPoint(x: 775, y: 712))
+            graphics.closePath()
+            graphics.fillPath()
+
+            "50".draw(
+                at: CGPoint(x: 475, y: 635),
+                withAttributes: [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 40, weight: .medium),
+                    .foregroundColor: UIColor.black
+                ]
+            )
+        }
+
+        let result = try DrawingLineDetector().process(image, paperSizeMM: paperSize)
+
+        XCTAssertEqual(
+            result.graph.arrowAnnotations.count,
+            2,
+            "小箭头必须绕过普通多边形尺寸阈值并进入语义图。"
+                + " lines=\(result.lines) candidates=\(result.arrowCandidates)"
+                + " text=\(result.graph.textAnnotations) polygons=\(result.polygons)"
+        )
+        XCTAssertEqual(
+            result.graph.primitives.filter { $0.role == .dimension }.count,
+            1
+        )
+        XCTAssertTrue(result.graph.relations.contains { $0.kind == .dimensionAssociation })
+        XCTAssertTrue(result.graph.relations.filter { $0.kind == .arrowAssociation }.count == 2)
+    }
+
+    func testCorrectedCameraFixtureTargetsAreNotPromotedToDimensions() throws {
+        let bundle = Bundle(for: Self.self)
+        let url = try XCTUnwrap(
+            bundle.url(
+                forResource: "IMG_2814_corrected",
+                withExtension: "jpg",
+                subdirectory: "Fixtures"
+            ) ?? bundle.url(forResource: "IMG_2814_corrected", withExtension: "jpg")
+        )
+        let image = try XCTUnwrap(UIImage(contentsOfFile: url.path))
+
+        let result = try DrawingLineDetector().process(
+            image,
+            paperSizeMM: CGSize(width: 210, height: 297)
+        )
+
+        XCTAssertTrue(
+            result.graph.arrowAnnotations.isEmpty,
+            "实拍样张的十字/圆靶端点不得成为已确认箭头：\(result.graph.arrowAnnotations)"
+        )
+        XCTAssertTrue(
+            result.graph.primitives.allSatisfy { $0.role != .dimension },
+            "AB/CD/EF 标定文字与十字端点不得形成工程尺寸关系。"
+        )
+        XCTAssertFalse(
+            result.graph.relations.contains { $0.kind == .dimensionAssociation }
         )
     }
 

@@ -70,10 +70,15 @@ final class VisionOpenCVScanProcessor: @unchecked Sendable {
 
     func process(_ image: UIImage, mode: Mode) async throws -> Result {
         let input = Input(image: image, mode: mode)
-        return try await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             return try Self.processSynchronously(input)
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private static func processSynchronously(_ input: Input) throws -> Result {

@@ -14,14 +14,17 @@ struct MeasurementView: View {
     @State private var correctedImage: UIImage?
     @State private var isProcessing = false
     @State private var showsAutomaticMeasurements = true
+    @State private var smartSnappingEnabled = true
     @State private var statusMessage = "选择图纸尺寸，将整张图纸的四角放入导框。"
     @State private var statusIsError = false
     @State private var pageConfidence: Float?
     @State private var pageProcessingDuration: TimeInterval?
     @State private var lineProcessingDuration: TimeInterval?
     @State private var processedImageToken: ObjectIdentifier?
+    @State private var processingGeneration = UUID()
+    @State private var processingTask: Task<Void, Never>?
 #if DEBUG
-    @State private var runsLegacyLineComparison = true
+    @State private var runsLegacyLineComparison = false
     @State private var legacyLineComparison: DrawingLineDetector.DetectionResult?
 #endif
 
@@ -55,6 +58,8 @@ struct MeasurementView: View {
         .task(id: isActive) {
             if isActive, correctedImage == nil {
                 camera.start()
+            } else if !isActive {
+                cancelProcessing()
             }
         }
         .onChange(of: selectedPaper) { _, _ in
@@ -68,9 +73,15 @@ struct MeasurementView: View {
             guard processedImageToken != token else { return }
             processedImageToken = token
             camera.stop()
-            Task {
-                await processCapturedImage(image)
+            processingTask?.cancel()
+            let generation = UUID()
+            processingGeneration = generation
+            processingTask = Task {
+                await processCapturedImage(image, generation: generation)
             }
+        }
+        .onDisappear {
+            cancelProcessing()
         }
     }
 
@@ -235,6 +246,22 @@ struct MeasurementView: View {
                             && model.automaticPolygons.isEmpty
                     )
 
+                Toggle("手动标点智能吸附", isOn: $smartSnappingEnabled)
+                    .font(.subheadline)
+                    .disabled(model.snapAnchors.isEmpty)
+
+                if smartSnappingEnabled, !model.snapAnchors.isEmpty {
+                    Text("已生成 \(model.snapAnchors.count) 个可靠端点、交点、圆心或顶点；点击附近时会自动对齐。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if model.classifiedPrimitiveCount > 0 {
+                    Text("语义图：已分类 \(model.classifiedPrimitiveCount) 个图元，其中 \(model.dimensionLineCount) 条尺寸线、\(model.arrowCount) 个箭头、\(model.dimensionAssociationCount) 个尺寸关联。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Text("双指缩放，放大后拖动查看。轻点图纸仍可设置手动 A/B 点并拖动微调。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -243,7 +270,8 @@ struct MeasurementView: View {
             MeasurementCanvas(
                 image: image,
                 model: model,
-                showsAutomaticMeasurements: showsAutomaticMeasurements
+                showsAutomaticMeasurements: showsAutomaticMeasurements,
+                smartSnappingEnabled: smartSnappingEnabled
             )
             .frame(height: 560)
             .background(.background, in: RoundedRectangle(cornerRadius: 16))
@@ -369,7 +397,8 @@ struct MeasurementView: View {
     }
 
     @MainActor
-    private func processCapturedImage(_ image: UIImage) async {
+    private func processCapturedImage(_ image: UIImage, generation: UUID) async {
+        guard processingGeneration == generation, !Task.isCancelled else { return }
         guard hasValidPaperSize else {
             statusMessage = "请先输入有效的图纸宽高。"
             statusIsError = true
@@ -383,11 +412,13 @@ struct MeasurementView: View {
         pageConfidence = nil
         pageProcessingDuration = nil
         lineProcessingDuration = nil
-        model.updatePaperSize(selectedPaperSizeMM)
+        let paperSizeMM = selectedPaperSizeMM
+        model.updatePaperSize(paperSizeMM)
 
         do {
             statusMessage = "正在检测纸张、校正透视并均衡文档画面…"
-            let scan = try await scanProcessor.process(image, paperSizeMM: selectedPaperSizeMM)
+            let scan = try await scanProcessor.process(image, paperSizeMM: paperSizeMM)
+            guard processingGeneration == generation, !Task.isCancelled else { return }
             let rectifiedImage = scan.scannedImage
             pageConfidence = scan.pageConfidence
             pageProcessingDuration = scan.totalProcessingDuration
@@ -399,12 +430,14 @@ struct MeasurementView: View {
             do {
                 let lineResult = try await lineDetector.detect(
                     in: rectifiedImage,
-                    paperSizeMM: selectedPaperSizeMM
+                    paperSizeMM: paperSizeMM
                 )
+                guard processingGeneration == generation, !Task.isCancelled else { return }
                 model.setAutomaticMeasurements(
                     lines: lineResult.lines,
                     circles: lineResult.circles,
-                    polygons: lineResult.polygons
+                    polygons: lineResult.polygons,
+                    graph: lineResult.graph
                 )
                 lineProcessingDuration = lineResult.processingDuration
                 let filteringSummary = [
@@ -427,13 +460,15 @@ struct MeasurementView: View {
                     legacyConfiguration.straightLineBackend = .legacyRaster
                     legacyLineComparison = try? await DrawingLineDetector(
                         configuration: legacyConfiguration
-                    ).detect(in: rectifiedImage, paperSizeMM: selectedPaperSizeMM)
+                    ).detect(in: rectifiedImage, paperSizeMM: paperSizeMM)
+                    guard processingGeneration == generation, !Task.isCancelled else { return }
                 } else {
                     legacyLineComparison = nil
                 }
 #endif
                 statusMessage = completionMessage
             } catch {
+                guard processingGeneration == generation, !Task.isCancelled else { return }
                 model.clearAutomaticMeasurements()
 #if DEBUG
                 legacyLineComparison = nil
@@ -442,6 +477,7 @@ struct MeasurementView: View {
                 statusIsError = true
             }
         } catch {
+            guard processingGeneration == generation, !Task.isCancelled else { return }
             correctedImage = nil
             statusMessage = error.localizedDescription
             statusIsError = true
@@ -452,7 +488,9 @@ struct MeasurementView: View {
             }
         }
 
+        guard processingGeneration == generation else { return }
         isProcessing = false
+        processingTask = nil
     }
 
     @ViewBuilder
@@ -501,6 +539,7 @@ struct MeasurementView: View {
     }
 
     private func resetForRetake() {
+        cancelProcessing()
         correctedImage = nil
         pageConfidence = nil
         pageProcessingDuration = nil
@@ -517,6 +556,13 @@ struct MeasurementView: View {
         if isActive {
             camera.start()
         }
+    }
+
+    private func cancelProcessing() {
+        processingTask?.cancel()
+        processingTask = nil
+        processingGeneration = UUID()
+        isProcessing = false
     }
 
     private var automaticMeasurementSummary: String {

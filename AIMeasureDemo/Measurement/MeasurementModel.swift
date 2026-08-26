@@ -15,6 +15,8 @@ final class MeasurementModel: ObservableObject {
     @Published private(set) var automaticLines: [DetectedLineSegment] = []
     @Published private(set) var automaticCircles: [DetectedCircle] = []
     @Published private(set) var automaticPolygons: [DetectedPolygon] = []
+    @Published private(set) var drawingGraph: EngineeringDrawingGraph?
+    @Published private(set) var snapAnchors: [EngineeringDrawingSnapAnchor] = []
     @Published private(set) var currentPaperSizeMM: CGSize
 
     /// Denominator N in the drawing scale `1:N`.
@@ -40,6 +42,22 @@ final class MeasurementModel: ObservableObject {
 
     var hasMeasurement: Bool {
         pointA != nil && pointB != nil
+    }
+
+    var classifiedPrimitiveCount: Int {
+        drawingGraph?.primitives.filter { $0.role != .unknown }.count ?? 0
+    }
+
+    var dimensionLineCount: Int {
+        drawingGraph?.primitives.filter { $0.role == .dimension }.count ?? 0
+    }
+
+    var dimensionAssociationCount: Int {
+        drawingGraph?.relations.filter { $0.kind == .dimensionAssociation }.count ?? 0
+    }
+
+    var arrowCount: Int {
+        drawingGraph?.arrowAnnotations.count ?? 0
     }
 
     var canUndo: Bool {
@@ -131,17 +149,74 @@ final class MeasurementModel: ObservableObject {
     func setAutomaticMeasurements(
         lines: [DetectedLineSegment],
         circles: [DetectedCircle],
-        polygons: [DetectedPolygon]
+        polygons: [DetectedPolygon],
+        graph: EngineeringDrawingGraph? = nil
     ) {
         automaticLines = lines
         automaticCircles = circles
         automaticPolygons = polygons
+        drawingGraph = graph
+        snapAnchors = graph.map {
+            EngineeringDrawingSnapEngine.anchors(
+                in: $0,
+                paperSizeMM: currentPaperSizeMM
+            )
+        } ?? []
     }
 
     func clearAutomaticMeasurements() {
         automaticLines = []
         automaticCircles = []
         automaticPolygons = []
+        drawingGraph = nil
+        snapAnchors = []
+    }
+
+    func semanticRole(forLineID id: Int) -> EngineeringDrawingSemanticRole {
+        guard let graph = drawingGraph else { return .unknown }
+        return graph.primitives.first { primitive in
+            guard primitive.sourceID == id else { return false }
+            if case .line = primitive.geometry { return true }
+            return false
+        }?.role ?? .unknown
+    }
+
+    func declaredDimension(forLineID id: Int) -> ParsedEngineeringDimensionText? {
+        guard let graph = drawingGraph,
+              let relation = declaredDimensionRelation(forLineID: id, in: graph) else { return nil }
+        let textID: String?
+        if case let .text(id) = relation.first {
+            textID = id
+        } else if case let .text(id) = relation.second {
+            textID = id
+        } else {
+            textID = nil
+        }
+        guard let textID, let annotation = graph.text(id: textID) else { return nil }
+        return EngineeringDimensionTextParser().parse(annotation.text)
+    }
+
+    func declaredDimensionConfidence(forLineID id: Int) -> Double? {
+        guard let graph = drawingGraph else { return nil }
+        return declaredDimensionRelation(forLineID: id, in: graph)?.confidence
+    }
+
+    private func declaredDimensionRelation(
+        forLineID id: Int,
+        in graph: EngineeringDrawingGraph
+    ) -> EngineeringDrawingRelation? {
+        guard let primitive = graph.primitives.first(where: { primitive in
+                  guard primitive.sourceID == id else { return false }
+                  if case .line = primitive.geometry { return true }
+                  return false
+              }) else { return nil }
+        let node = EngineeringDrawingNodeReference.primitive(primitive.id)
+        return graph.relations.first { relation in
+            guard relation.kind == .dimensionAssociation else { return false }
+            if relation.first == node, case .text = relation.second { return true }
+            if relation.second == node, case .text = relation.first { return true }
+            return false
+        }
     }
 
     func updatePaperSize(_ size: CGSize) {

@@ -6,12 +6,14 @@ struct MeasurementCanvas: View {
     let image: UIImage
     @ObservedObject var model: MeasurementModel
     var showsAutomaticMeasurements = true
+    var smartSnappingEnabled = true
     var showsControls = true
 
     @State private var zoomScale: CGFloat = 1
     @State private var settledZoomScale: CGFloat = 1
     @State private var panOffset: CGSize = .zero
     @State private var dragOrigin: CGSize = .zero
+    @State private var activeSnapAnchor: EngineeringDrawingSnapAnchor?
 
     var body: some View {
         VStack(spacing: 10) {
@@ -46,7 +48,17 @@ struct MeasurementCanvas: View {
                                         from: event.location,
                                         imageRect: imageRect
                                     ) else { return }
-                                    model.addPoint(normalized)
+                                    if let anchor = Self.closestSnapAnchor(
+                                        to: event.location,
+                                        candidates: model.snapAnchors,
+                                        imageRect: imageRect
+                                    ), smartSnappingEnabled {
+                                        activeSnapAnchor = anchor
+                                        model.addPoint(anchor.point)
+                                    } else {
+                                        activeSnapAnchor = nil
+                                        model.addPoint(normalized)
+                                    }
                                 }
                         )
                         .simultaneousGesture(
@@ -94,6 +106,7 @@ struct MeasurementCanvas: View {
                         automaticOverlay(in: imageRect)
                     }
                     manualMeasurementOverlay(in: imageRect)
+                    snapIndicator(in: imageRect)
                 }
                 .clipped()
                 .coordinateSpace(name: "measurement-canvas")
@@ -103,12 +116,22 @@ struct MeasurementCanvas: View {
                 controls
             }
         }
+        .onChange(of: smartSnappingEnabled) { _, enabled in
+            if !enabled { activeSnapAnchor = nil }
+        }
+        .onChange(of: model.snapAnchors) { _, anchors in
+            guard let activeSnapAnchor else { return }
+            if !anchors.contains(where: { $0.id == activeSnapAnchor.id }) {
+                self.activeSnapAnchor = nil
+            }
+        }
     }
 
     private var controls: some View {
         HStack(spacing: 10) {
             Button {
                 model.undo()
+                activeSnapAnchor = nil
             } label: {
                 Label("撤销标点", systemImage: "arrow.uturn.backward")
             }
@@ -116,6 +139,7 @@ struct MeasurementCanvas: View {
 
             Button(role: .destructive) {
                 model.clear()
+                activeSnapAnchor = nil
             } label: {
                 Image(systemName: "trash")
             }
@@ -183,7 +207,19 @@ struct MeasurementCanvas: View {
             // labels and hide later labels that would collide, while still drawing
             // every accepted geometry segment.
             var occupiedLineLabels: [CGRect] = []
-            for line in model.automaticLines {
+            let orderedLines = model.automaticLines.sorted { first, second in
+                let firstPriority = model.semanticRole(forLineID: first.id) == .dimension ? 0 : 1
+                let secondPriority = model.semanticRole(forLineID: second.id) == .dimension ? 0 : 1
+                if firstPriority != secondPriority { return firstPriority < secondPriority }
+                if first.paperLengthMM != second.paperLengthMM {
+                    return first.paperLengthMM > second.paperLengthMM
+                }
+                return first.id < second.id
+            }
+            for line in orderedLines {
+                let semanticRole = model.semanticRole(forLineID: line.id)
+                let declaredDimension = model.declaredDimension(forLineID: line.id)
+                let declaredDimensionConfidence = model.declaredDimensionConfidence(forLineID: line.id)
                 let start = Self.displayPoint(for: line.start, in: imageRect)
                 let end = Self.displayPoint(for: line.end, in: imageRect)
                 let midpoint = CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
@@ -200,7 +236,10 @@ struct MeasurementCanvas: View {
                 path.addLine(to: end)
                 context.stroke(
                     path,
-                    with: .color(.cyan.opacity(0.35 + line.confidence * 0.62)),
+                    with: .color(
+                        Self.lineColor(for: semanticRole)
+                            .opacity(0.35 + line.confidence * 0.62)
+                    ),
                     style: StrokeStyle(
                         lineWidth: 2,
                         lineCap: .round,
@@ -209,12 +248,17 @@ struct MeasurementCanvas: View {
                 )
 
                 let resolvedText = context.resolve(
-                    Text(Self.lineText(line))
+                    Text(Self.lineText(
+                        line,
+                        role: semanticRole,
+                        declaredDimension: declaredDimension,
+                        declaredDimensionConfidence: declaredDimensionConfidence
+                    ))
                         .font(.system(size: 10, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.white)
                 )
-                let textSize = resolvedText.measure(in: CGSize(width: 110, height: 20))
+                let textSize = resolvedText.measure(in: CGSize(width: 220, height: 20))
                 let labelRect = CGRect(
                     x: labelPoint.x - textSize.width / 2 - 4,
                     y: labelPoint.y - textSize.height / 2 - 2,
@@ -225,10 +269,24 @@ struct MeasurementCanvas: View {
                     occupiedLineLabels.append(labelRect)
                     context.fill(
                         Path(roundedRect: labelRect, cornerRadius: labelRect.height / 2),
-                        with: .color(.blue.opacity(0.82))
+                        with: .color(Self.lineColor(for: semanticRole).opacity(0.82))
                     )
                     context.draw(resolvedText, at: labelPoint, anchor: .center)
                 }
+            }
+
+            for arrow in model.drawingGraph?.arrowAnnotations ?? [] {
+                let tip = Self.displayPoint(for: arrow.tip, in: imageRect)
+                let radius = 4.0 + arrow.confidence * 2.0
+                context.fill(
+                    Path(ellipseIn: CGRect(
+                        x: tip.x - radius,
+                        y: tip.y - radius,
+                        width: radius * 2,
+                        height: radius * 2
+                    )),
+                    with: .color(.pink.opacity(0.72 + arrow.confidence * 0.25))
+                )
             }
 
             for circle in model.automaticCircles {
@@ -331,6 +389,28 @@ struct MeasurementCanvas: View {
         .accessibilityHint("可拖动微调位置")
     }
 
+    @ViewBuilder
+    private func snapIndicator(in imageRect: CGRect) -> some View {
+        if smartSnappingEnabled, let anchor = activeSnapAnchor {
+            let displayPoint = Self.displayPoint(for: anchor.point, in: imageRect)
+            ZStack {
+                Circle()
+                    .stroke(.mint, style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
+                    .frame(width: 38, height: 38)
+                Text(anchor.kind.displayName)
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(.mint.opacity(0.9), in: Capsule())
+                    .offset(y: 27)
+            }
+            .position(displayPoint)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
     private enum EditablePoint {
         case pointA
         case pointB
@@ -348,9 +428,29 @@ struct MeasurementCanvas: View {
                 ) else { return }
                 switch editablePoint {
                 case .pointA:
-                    model.setPointA(normalized)
+                    if let anchor = Self.closestSnapAnchor(
+                        to: value.location,
+                        candidates: model.snapAnchors,
+                        imageRect: imageRect
+                    ), smartSnappingEnabled {
+                        activeSnapAnchor = anchor
+                        model.setPointA(anchor.point)
+                    } else {
+                        activeSnapAnchor = nil
+                        model.setPointA(normalized)
+                    }
                 case .pointB:
-                    model.setPointB(normalized)
+                    if let anchor = Self.closestSnapAnchor(
+                        to: value.location,
+                        candidates: model.snapAnchors,
+                        imageRect: imageRect
+                    ), smartSnappingEnabled {
+                        activeSnapAnchor = anchor
+                        model.setPointB(anchor.point)
+                    } else {
+                        activeSnapAnchor = nil
+                        model.setPointB(normalized)
+                    }
                 }
             }
     }
@@ -371,8 +471,44 @@ struct MeasurementCanvas: View {
         return String(format: "%.1f mm", millimetres)
     }
 
-    private static func lineText(_ line: DetectedLineSegment) -> String {
-        "\(lengthText(line.paperLengthMM)) · \(Int((line.confidence * 100).rounded()))%"
+    private static func lineText(
+        _ line: DetectedLineSegment,
+        role: EngineeringDrawingSemanticRole = .unknown,
+        declaredDimension: ParsedEngineeringDimensionText? = nil,
+        declaredDimensionConfidence: Double? = nil
+    ) -> String {
+        let rolePrefix: String
+        switch role {
+        case .dimension: rolePrefix = "尺寸 · "
+        case .extension: rolePrefix = "延长 · "
+        case .objectContour: rolePrefix = "轮廓 · "
+        case .center: rolePrefix = "中心 · "
+        case .hidden: rolePrefix = "隐藏 · "
+        case .hatch: rolePrefix = "剖面 · "
+        case .border: rolePrefix = "边框 · "
+        case .table: rolePrefix = "表格 · "
+        case .arrow: rolePrefix = "箭头 · "
+        case .unknown: rolePrefix = ""
+        }
+        if role == .dimension, let declaredDimension {
+            let status = (declaredDimensionConfidence ?? 0) >= 0.75 ? "标称" : "疑似 OCR"
+            return "\(status) \(declaredDimension.displayText) · 纸面 \(lengthText(line.paperLengthMM)) · \(Int((line.confidence * 100).rounded()))%"
+        }
+        return "\(rolePrefix)\(lengthText(line.paperLengthMM)) · \(Int((line.confidence * 100).rounded()))%"
+    }
+
+    private static func lineColor(for role: EngineeringDrawingSemanticRole) -> Color {
+        switch role {
+        case .dimension: .orange
+        case .extension: .yellow
+        case .objectContour: .green
+        case .center: .indigo
+        case .hidden: .gray
+        case .hatch: .brown
+        case .border, .table: .gray
+        case .arrow: .pink
+        case .unknown: .cyan
+        }
     }
 
     private static func circleText(_ circle: DetectedCircle) -> String {
@@ -432,6 +568,41 @@ struct MeasurementCanvas: View {
             x: imageRect.minX + normalizedPoint.x * imageRect.width,
             y: imageRect.minY + normalizedPoint.y * imageRect.height
         )
+    }
+
+    /// Selects in display space so the touch target remains 22 pt at every zoom level.
+    static func closestSnapAnchor(
+        to displayLocation: CGPoint,
+        candidates: [EngineeringDrawingSnapAnchor],
+        imageRect: CGRect,
+        maximumDistance: CGFloat = 22
+    ) -> EngineeringDrawingSnapAnchor? {
+        guard imageRect.width > 0,
+              imageRect.height > 0,
+              maximumDistance >= 0 else { return nil }
+        let ranked = candidates.compactMap { candidate -> (EngineeringDrawingSnapAnchor, CGFloat)? in
+            let displayPoint = displayPoint(for: candidate.point, in: imageRect)
+            let distance = hypot(
+                displayLocation.x - displayPoint.x,
+                displayLocation.y - displayPoint.y
+            )
+            guard distance <= maximumDistance else { return nil }
+            return (candidate, distance)
+        }
+        guard let nearestDistance = ranked.map(\.1).min() else { return nil }
+        return ranked
+            .filter { $0.1 <= nearestDistance + 3 }
+            .sorted { lhs, rhs in
+                if lhs.0.kind.selectionPriority != rhs.0.kind.selectionPriority {
+                    return lhs.0.kind.selectionPriority < rhs.0.kind.selectionPriority
+                }
+                if lhs.1 != rhs.1 { return lhs.1 < rhs.1 }
+                if lhs.0.confidence != rhs.0.confidence {
+                    return lhs.0.confidence > rhs.0.confidence
+                }
+                return lhs.0.id < rhs.0.id
+            }
+            .first?.0
     }
 
     static func zoomedRect(

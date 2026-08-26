@@ -24,12 +24,17 @@ final class DocumentScanProcessor: @unchecked Sendable {
 
     func process(_ image: UIImage, paperSizeMM: CGSize) async throws -> Result {
         let transfer = Transfer(image: image, paperSizeMM: paperSizeMM)
-        return try await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let result = try Self.processSynchronously(transfer)
             try Task.checkCancellation()
             return result
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private static func processSynchronously(_ transfer: Transfer) throws -> Result {
@@ -49,6 +54,7 @@ final class DocumentScanProcessor: @unchecked Sendable {
             warnings.append("OpenCV 画面增强已回退：\(error.localizedDescription)")
         }
         let openCVDuration = ProcessInfo.processInfo.systemUptime - openCVStart
+        try Task.checkCancellation()
 
         return Result(
             scannedImage: scannedImage,
