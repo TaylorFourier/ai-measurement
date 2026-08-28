@@ -2,372 +2,217 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
+/// Standalone scan preview. The historical type name is retained so existing tab and
+/// preview references do not need migration, but production scanning now uses VisionKit.
 struct VisionOpenCVScanTestView: View {
-    private enum PreviewStage: String, CaseIterable, Identifiable {
-        case original = "原图"
-        case rectified = "裁纸"
-        case result = "扫描"
-
-        var id: Self { self }
-    }
-
-    @State private var selectedPhoto: PhotosPickerItem?
-    @State private var sourceImage: UIImage?
-    @State private var result: VisionOpenCVScanProcessor.Result?
-    @State private var selectedMode = VisionOpenCVScanProcessor.Mode.color
-    @State private var previewStage = PreviewStage.original
+    @State private var showsSystemScanner = false
+    @State private var selectedItem: PhotosPickerItem?
+    @State private var scannedImage: UIImage?
+    @State private var scanSource: DocumentScanProcessor.Source?
     @State private var isProcessing = false
-    @State private var showsCamera = false
-    @State private var statusMessage = "从相册选择或拍摄一张文档照片。"
+    @State private var statusMessage = "使用系统文档相机扫描，或选择已经裁正好的扫描图。"
     @State private var statusIsError = false
+    @State private var processingGeneration = UUID()
     @State private var processingTask: Task<Void, Never>?
 
-    private let processor = VisionOpenCVScanProcessor()
+    private let processor = DocumentScanProcessor()
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                introductionCard
-                imageSourceCard
+                scanActions
 
-                if sourceImage != nil {
-                    modeCard
-                    previewCard
-                    actionCard
+                if let scannedImage {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("高清扫描结果", systemImage: "doc.richtext")
+                            .font(.headline)
+                        Image(uiImage: scannedImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity)
+                            .background(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        Text("图像最长保留至 4800 像素，小图不会强制放大；不再执行全图高斯模糊或全局二值化。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .standaloneScanCardStyle()
                 }
 
-                statusCard
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(
+                        statusIsError ? "需要处理" : "当前状态",
+                        systemImage: statusIsError
+                            ? "exclamationmark.triangle.fill"
+                            : "checkmark.circle.fill"
+                    )
+                    .font(.headline)
+                    .foregroundStyle(statusIsError ? .orange : .blue)
+                    Text(statusMessage)
+                        .font(.subheadline)
+                    if let scanSource {
+                        LabeledContent("扫描方式", value: scanSource.title)
+                            .font(.caption)
+                    }
+                }
+                .standaloneScanCardStyle()
             }
             .padding()
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle("传统文档扫描")
+        .navigationTitle("系统文档扫描")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: selectedPhoto) { _, item in
+        .onChange(of: selectedItem) { _, item in
             guard let item else { return }
-            loadPhoto(item)
+            importExistingScan(item)
         }
-        .onChange(of: selectedMode) { _, newMode in
-            result = nil
-            previewStage = .original
-            statusIsError = false
-            statusMessage = "已选择“\(newMode.title)”，点按开始处理。"
-        }
-        .sheet(isPresented: $showsCamera) {
-            VisionScanCameraPicker { image in
-                acceptSourceImage(image)
-            }
+        .fullScreenCover(isPresented: $showsSystemScanner) {
+            SystemDocumentScanner(
+                isPresented: $showsSystemScanner,
+                onCompletion: { result in
+                    process(
+                        result.firstPage,
+                        source: .systemDocumentCamera,
+                        pageCount: result.pageCount
+                    )
+                },
+                onFailure: { error in
+                    statusMessage = "系统文档扫描失败：\(error.localizedDescription)"
+                    statusIsError = true
+                },
+                onCancel: {}
+            )
             .ignoresSafeArea()
         }
         .onDisappear {
-            processingTask?.cancel()
+            cancelProcessing()
         }
     }
 
-    private var introductionCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Apple Vision + Core Image + OpenCV", systemImage: "doc.viewfinder")
-                .font(.headline)
-            Text("先检测纸张并纠正透视，再进行光照均衡、灰度或黑白扫描。全程本机运行，不使用神经网络模型，并可独立检查每个处理阶段。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+    private var scanActions: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "doc.viewfinder")
+                .font(.system(size: 52, weight: .light))
+                .foregroundStyle(.blue)
 
-            LabeledContent("OpenCV", value: OpenCVDocumentScanner.version())
-                .font(.caption)
-        }
-        .visionScanCardStyle()
-    }
-
-    private var imageSourceCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("测试图片", systemImage: "photo.on.rectangle")
-                .font(.headline)
-
-            HStack(spacing: 12) {
-                PhotosPicker(selection: $selectedPhoto, matching: .images) {
-                    Label("从相册选择", systemImage: "photo")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isProcessing)
-
-                Button {
-                    showsCamera = true
-                } label: {
-                    Label("直接拍摄", systemImage: "camera")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(isProcessing || !UIImagePickerController.isSourceTypeAvailable(.camera))
-            }
-
-            if let sourceImage {
-                LabeledContent("原图尺寸", value: sourceImage.visionScanPixelSizeText)
-                    .font(.caption)
-            }
-        }
-        .visionScanCardStyle()
-    }
-
-    private var modeCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("输出模式", systemImage: "slider.horizontal.3")
-                .font(.headline)
-
-            Picker("输出模式", selection: $selectedMode) {
-                ForEach(VisionOpenCVScanProcessor.Mode.allCases) { mode in
-                    Label(mode.title, systemImage: mode.systemImage)
-                        .tag(mode)
-                }
-            }
-            .pickerStyle(.menu)
-            .disabled(isProcessing)
-
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: selectedMode.systemImage)
-                    .foregroundStyle(.blue)
-                    .frame(width: 22)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(selectedMode.title)
-                        .font(.subheadline.weight(.semibold))
-                    Text(selectedMode.detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .visionScanCardStyle()
-    }
-
-    private var previewCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("处理阶段", systemImage: "rectangle.split.3x1")
-                    .font(.headline)
-                Spacer()
-            }
-
-            if result != nil {
-                Picker("处理阶段", selection: $previewStage) {
-                    ForEach(PreviewStage.allCases) { stage in
-                        Text(stage.rawValue).tag(stage)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-
-            ZStack {
-                Color.black.opacity(0.92)
-                if let image = displayedImage {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-
-                if isProcessing {
-                    Color.black.opacity(0.42)
-                    VStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.large)
-                            .tint(.white)
-                        Text("正在检测纸张并生成扫描图…")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                    }
-                }
-            }
-            .frame(height: 440)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-
-            if let displayedImage {
-                HStack {
-                    Text("当前显示：\(previewStage.rawValue)")
-                    Spacer()
-                    Text(displayedImage.visionScanPixelSizeText)
-                }
+            Text("系统会跨多帧跟踪纸张边缘，并在保存前提供四角复核。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            }
-        }
-        .visionScanCardStyle()
-    }
+                .multilineTextAlignment(.center)
 
-    private var actionCard: some View {
-        VStack(spacing: 10) {
             Button {
-                runScan()
+                showsSystemScanner = true
             } label: {
-                Label(result == nil ? "开始处理" : "重新处理", systemImage: "play.fill")
-                    .font(.headline)
+                Label("扫描文档", systemImage: "camera.viewfinder")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(sourceImage == nil || isProcessing)
+            .disabled(!SystemDocumentScanner.isSupported || isProcessing)
 
-            if let result {
-                Button {
-                    acceptSourceImage(result.scannedImage)
-                } label: {
-                    Label("将扫描结果作为下一次输入", systemImage: "arrow.triangle.2.circlepath")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(isProcessing)
+            PhotosPicker(selection: $selectedItem, matching: .images) {
+                Label("选择已裁正扫描图", systemImage: "photo.on.rectangle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .disabled(isProcessing)
+
+            if isProcessing {
+                ProgressView("正在准备高清扫描页…")
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .visionScanCardStyle()
+        .standaloneScanCardStyle()
     }
 
-    private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(
-                statusIsError ? "处理失败" : "当前状态",
-                systemImage: statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
-            )
-            .font(.headline)
-            .foregroundStyle(statusIsError ? .orange : .blue)
-
-            Text(statusMessage)
-                .font(.subheadline)
-
-            if let result {
-                LabeledContent("纸张检测", value: String(format: "置信度 %.0f%%", result.pageConfidence * 100))
-                LabeledContent("裁纸与透视", value: String(format: "%.2f 秒", result.pageProcessingDuration))
-                LabeledContent("OpenCV 处理", value: String(format: "%.2f 秒", result.openCVProcessingDuration))
-                LabeledContent("总耗时", value: String(format: "%.2f 秒", result.totalProcessingDuration))
-            }
-        }
-        .font(.caption)
-        .visionScanCardStyle()
-    }
-
-    private var displayedImage: UIImage? {
-        switch previewStage {
-        case .original:
-            sourceImage
-        case .rectified:
-            result?.rectifiedImage ?? sourceImage
-        case .result:
-            result?.scannedImage ?? sourceImage
-        }
-    }
-
-    private func loadPhoto(_ item: PhotosPickerItem) {
-        statusIsError = false
-        statusMessage = "正在读取照片…"
-        Task {
-            do {
-                guard let data = try await item.loadTransferable(type: Data.self),
-                      let image = UIImage(data: data) else {
-                    throw VisionOpenCVScanError.photoCannotBeDecoded
-                }
-                acceptSourceImage(image)
-            } catch {
-                statusIsError = true
-                statusMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func acceptSourceImage(_ image: UIImage) {
+    @MainActor
+    private func importExistingScan(_ item: PhotosPickerItem) {
         processingTask?.cancel()
-        sourceImage = image
-        result = nil
-        previewStage = .original
-        isProcessing = false
-        statusIsError = false
-        statusMessage = "图片已载入，点按开始处理。"
-    }
-
-    private func runScan() {
-        guard let sourceImage else { return }
-        processingTask?.cancel()
+        let generation = UUID()
+        processingGeneration = generation
         isProcessing = true
-        result = nil
-        previewStage = .original
         statusIsError = false
-        statusMessage = "正在执行\(selectedMode.title)…"
-
+        statusMessage = "正在读取已裁正扫描图…"
         processingTask = Task {
             do {
-                let output = try await processor.process(sourceImage, mode: selectedMode)
-                try Task.checkCancellation()
-                result = output
-                previewStage = selectedMode == .rectification ? .rectified : .result
-                statusMessage = "\(selectedMode.title)完成，可切换三个阶段检查效果。"
-            } catch is CancellationError {
-                return
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    throw StandaloneScanError.imageCannotBeDecoded
+                }
+                let image = try ScannedImageLoader.decode(data)
+                guard processingGeneration == generation, !Task.isCancelled else { return }
+                processingTask = nil
+                process(image, source: .importedScan, pageCount: 1)
             } catch {
-                statusIsError = true
+                guard processingGeneration == generation, !Task.isCancelled else { return }
+                isProcessing = false
+                processingTask = nil
                 statusMessage = error.localizedDescription
+                statusIsError = true
             }
-            isProcessing = false
+            selectedItem = nil
         }
+    }
+
+    @MainActor
+    private func process(
+        _ image: UIImage,
+        source: DocumentScanProcessor.Source,
+        pageCount: Int
+    ) {
+        processingTask?.cancel()
+        let generation = UUID()
+        processingGeneration = generation
+        isProcessing = true
+        statusIsError = false
+        statusMessage = "正在保留高清线条并统一页面方向…"
+        processingTask = Task {
+            do {
+                let result = try await processor.process(
+                    image,
+                    paperSizeMM: image.size,
+                    source: source
+                )
+                guard processingGeneration == generation, !Task.isCancelled else { return }
+                scannedImage = result.scannedImage
+                scanSource = result.source
+                statusMessage = "扫描完成"
+                    + (pageCount > 1 ? "；共扫描 \(pageCount) 页，当前显示第 1 页" : "")
+                    + (result.warnings.isEmpty ? "" : "；\(result.warnings.joined(separator: "；"))")
+            } catch {
+                guard processingGeneration == generation, !Task.isCancelled else { return }
+                statusMessage = error.localizedDescription
+                statusIsError = true
+            }
+            guard processingGeneration == generation else { return }
+            isProcessing = false
+            processingTask = nil
+        }
+    }
+
+    @MainActor
+    private func cancelProcessing() {
+        processingTask?.cancel()
+        processingTask = nil
+        processingGeneration = UUID()
+        selectedItem = nil
+        isProcessing = false
     }
 }
 
-private enum VisionOpenCVScanError: LocalizedError {
-    case photoCannotBeDecoded
+private enum StandaloneScanError: LocalizedError {
+    case imageCannotBeDecoded
 
     var errorDescription: String? {
-        "无法读取所选照片，请换一张图片重试。"
-    }
-}
-
-private struct VisionScanCameraPicker: UIViewControllerRepresentable {
-    let onImage: (UIImage) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeUIViewController(context: Context) -> UIImagePickerController {
-        let controller = UIImagePickerController()
-        controller.sourceType = .camera
-        controller.cameraCaptureMode = .photo
-        controller.delegate = context.coordinator
-        return controller
-    }
-
-    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
-
-    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
-        private let parent: VisionScanCameraPicker
-
-        init(parent: VisionScanCameraPicker) {
-            self.parent = parent
-        }
-
-        func imagePickerController(
-            _ picker: UIImagePickerController,
-            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
-        ) {
-            if let image = info[.originalImage] as? UIImage {
-                parent.onImage(image)
-            }
-            parent.dismiss()
-        }
-
-        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            parent.dismiss()
-        }
-    }
-}
-
-private extension UIImage {
-    var visionScanPixelSizeText: String {
-        guard let cgImage else { return "未知" }
-        return "\(cgImage.width) × \(cgImage.height) px"
+        "无法读取所选扫描图，请换一张图片重试。"
     }
 }
 
 private extension View {
-    func visionScanCardStyle() -> some View {
-        frame(maxWidth: .infinity, alignment: .leading)
-            .padding()
+    func standaloneScanCardStyle() -> some View {
+        padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(.background, in: RoundedRectangle(cornerRadius: 16))
     }
 }

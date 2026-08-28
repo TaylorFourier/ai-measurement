@@ -1,4 +1,5 @@
 import Combine
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -6,6 +7,7 @@ struct MeasurementView: View {
     @ObservedObject var camera: CameraController
     @Binding var isActive: Bool
     @StateObject private var model = MeasurementModel()
+    @StateObject private var werk24Configuration = Werk24ConfigurationStore()
 
     @State private var selectedPaper = PaperFormat.a4
     @State private var paperOrientation: PaperOrientation = .portrait
@@ -15,14 +17,22 @@ struct MeasurementView: View {
     @State private var isProcessing = false
     @State private var showsAutomaticMeasurements = true
     @State private var smartSnappingEnabled = true
-    @State private var statusMessage = "选择图纸尺寸，将整张图纸的四角放入导框。"
+    @State private var statusMessage = "选择图纸尺寸后，扫描图纸或导入已裁正扫描图。"
     @State private var statusIsError = false
-    @State private var pageConfidence: Float?
+    @State private var scanSource: DocumentScanProcessor.Source?
+    @State private var scannedPageCount = 1
     @State private var pageProcessingDuration: TimeInterval?
     @State private var lineProcessingDuration: TimeInterval?
-    @State private var processedImageToken: ObjectIdentifier?
+    @State private var showsSystemScanner = false
+    @State private var selectedScanItem: PhotosPickerItem?
     @State private var processingGeneration = UUID()
     @State private var processingTask: Task<Void, Never>?
+    @State private var werk24Analysis: Werk24Analysis?
+    @State private var werk24ErrorMessage: String?
+    @State private var isWerk24Processing = false
+    @State private var showsWerk24Settings = false
+    @State private var werk24Generation = UUID()
+    @State private var werk24Task: Task<Void, Never>?
 #if DEBUG
     @State private var runsLegacyLineComparison = false
     @State private var legacyLineComparison: DrawingLineDetector.DetectionResult?
@@ -56,9 +66,7 @@ struct MeasurementView: View {
         .navigationTitle("智能图纸测量")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: isActive) {
-            if isActive, correctedImage == nil {
-                camera.start()
-            } else if !isActive {
+            if !isActive {
                 cancelProcessing()
             }
         }
@@ -68,17 +76,26 @@ struct MeasurementView: View {
         .onChange(of: paperOrientation) { _, _ in
             refreshReadyMessage()
         }
-        .onReceive(camera.$capturedImage.compactMap { $0 }) { image in
-            let token = ObjectIdentifier(image)
-            guard processedImageToken != token else { return }
-            processedImageToken = token
-            camera.stop()
-            processingTask?.cancel()
-            let generation = UUID()
-            processingGeneration = generation
-            processingTask = Task {
-                await processCapturedImage(image, generation: generation)
-            }
+        .onChange(of: selectedScanItem) { _, item in
+            guard let item else { return }
+            importExistingScan(item)
+        }
+        .fullScreenCover(isPresented: $showsSystemScanner) {
+            SystemDocumentScanner(
+                isPresented: $showsSystemScanner,
+                onCompletion: acceptSystemScan,
+                onFailure: { error in
+                    statusMessage = "系统文档扫描失败：\(error.localizedDescription)"
+                    statusIsError = true
+                },
+                onCancel: {
+                    refreshReadyMessage()
+                }
+            )
+            .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showsWerk24Settings) {
+            Werk24SettingsView(store: werk24Configuration)
         }
         .onDisappear {
             cancelProcessing()
@@ -142,75 +159,63 @@ struct MeasurementView: View {
 
     private var captureSection: some View {
         VStack(spacing: 12) {
-            ZStack {
-                CameraPreview(controller: camera)
-                    .frame(height: 440)
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
+            paperSizeCard
 
-                PaperGuideOverlay(
-                    paperSizeMM: selectedPaperSizeMM,
-                    label: selectedPaper.isCustom ? "自定义" : selectedPaper.name
-                )
-                .padding(8)
+            VStack(spacing: 16) {
+                Image(systemName: "doc.viewfinder")
+                    .font(.system(size: 54, weight: .light))
+                    .foregroundStyle(.blue)
 
-                VStack {
-                    HStack {
-                        Label("点按对焦 · 双指缩放", systemImage: "viewfinder")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(.black.opacity(0.55), in: Capsule())
-                            .foregroundStyle(.white)
-                        Spacer()
-                        Text(String(format: "%.1f×", camera.zoomFactor))
-                            .font(.caption.bold().monospacedDigit())
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(.black.opacity(0.55), in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    Spacer()
+                VStack(spacing: 6) {
+                    Text("系统文档扫描")
+                        .font(.headline)
+                    Text("自动跟踪纸张边缘、判断拍摄稳定性并校正透视；保存前可以手动调整四角。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .padding(12)
-                .allowsHitTesting(false)
-
-                if !camera.isRunning {
-                    ZStack {
-                        Color.black.opacity(0.36)
-                        if camera.isPreparing {
-                            ProgressView("正在准备相机…")
-                                .tint(.white)
-                                .foregroundStyle(.white)
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
-                    .allowsHitTesting(false)
-                }
-            }
-
-            VStack(spacing: 8) {
-                Text(camera.activeCameraName ?? "后置广角主摄")
-                    .font(.subheadline.weight(.semibold))
-                Text("请保持纸面平整、四角完整、文字与线条清晰")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
 
                 Button {
-                    camera.capturePhoto()
+                    camera.stop()
+                    showsSystemScanner = true
                 } label: {
-                    Label("拍摄", systemImage: "camera.circle.fill")
+                    Label("扫描图纸", systemImage: "camera.viewfinder")
                         .font(.headline)
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(!camera.isRunning || isProcessing || !hasValidPaperSize)
-            }
-            .frame(maxWidth: .infinity)
+                .disabled(
+                    !SystemDocumentScanner.isSupported
+                        || isProcessing
+                        || !hasValidPaperSize
+                )
 
-            paperSizeCard
+                PhotosPicker(selection: $selectedScanItem, matching: .images) {
+                    Label("选择已裁正扫描图", systemImage: "photo.on.rectangle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(isProcessing || !hasValidPaperSize)
+
+                Text("相册导入仅适用于已完成裁边和透视校正、页面比例接近原图纸的扫描图。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
+                if !SystemDocumentScanner.isSupported {
+                    Text("当前设备不支持系统文档相机，请选择已裁正扫描图。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity)
+            .background(.background, in: RoundedRectangle(cornerRadius: 18))
 
             if isProcessing {
-                ProgressView("正在扫描页面、校正透视并识别图元…")
+                ProgressView("正在准备高清扫描页并识别图元…")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -276,6 +281,16 @@ struct MeasurementView: View {
             .frame(height: 560)
             .background(.background, in: RoundedRectangle(cornerRadius: 16))
             .clipShape(RoundedRectangle(cornerRadius: 16))
+
+            Werk24ResultCard(
+                analysis: werk24Analysis,
+                isProcessing: isWerk24Processing,
+                errorMessage: werk24ErrorMessage,
+                isConfigured: werk24Configuration.configuration != nil,
+                onAnalyze: { startWerk24Analysis(image) },
+                onCancel: cancelWerk24Analysis,
+                onOpenSettings: { showsWerk24Settings = true }
+            )
 
 #if DEBUG
             if let legacyLineComparison {
@@ -374,16 +389,16 @@ struct MeasurementView: View {
             .font(.headline)
             .foregroundStyle(statusIsError ? .orange : .blue)
 
-            Text(camera.error?.localizedDescription ?? statusMessage)
+            Text(statusMessage)
                 .font(.subheadline)
 
-            if let confidence = pageConfidence {
-                LabeledContent("页面检测置信度", value: String(format: "%.0f%%", confidence * 100))
+            if let scanSource {
+                LabeledContent("扫描方式", value: scanSource.title)
                     .font(.caption)
             }
 
             if let duration = pageProcessingDuration {
-                LabeledContent("页面检测与矫正", value: String(format: "%.2f 秒", duration))
+                LabeledContent("高清页面归一化", value: String(format: "%.2f 秒", duration))
                     .font(.caption)
             }
 
@@ -397,7 +412,59 @@ struct MeasurementView: View {
     }
 
     @MainActor
-    private func processCapturedImage(_ image: UIImage, generation: UUID) async {
+    private func acceptSystemScan(_ result: SystemDocumentScanner.Result) {
+        scannedPageCount = result.pageCount
+        startProcessing(result.firstPage, source: .systemDocumentCamera)
+    }
+
+    @MainActor
+    private func importExistingScan(_ item: PhotosPickerItem) {
+        cancelProcessing()
+        isProcessing = true
+        statusIsError = false
+        statusMessage = "正在读取已裁正扫描图…"
+        let generation = UUID()
+        processingGeneration = generation
+        processingTask = Task {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    throw ScanInputError.imageCannotBeDecoded
+                }
+                let image = try ScannedImageLoader.decode(data)
+                guard processingGeneration == generation, !Task.isCancelled else { return }
+                scannedPageCount = 1
+                await processCapturedImage(
+                    image,
+                    source: .importedScan,
+                    generation: generation
+                )
+            } catch {
+                guard processingGeneration == generation, !Task.isCancelled else { return }
+                isProcessing = false
+                processingTask = nil
+                statusMessage = error.localizedDescription
+                statusIsError = true
+            }
+            selectedScanItem = nil
+        }
+    }
+
+    @MainActor
+    private func startProcessing(_ image: UIImage, source: DocumentScanProcessor.Source) {
+        processingTask?.cancel()
+        let generation = UUID()
+        processingGeneration = generation
+        processingTask = Task {
+            await processCapturedImage(image, source: source, generation: generation)
+        }
+    }
+
+    @MainActor
+    private func processCapturedImage(
+        _ image: UIImage,
+        source: DocumentScanProcessor.Source,
+        generation: UUID
+    ) async {
         guard processingGeneration == generation, !Task.isCancelled else { return }
         guard hasValidPaperSize else {
             statusMessage = "请先输入有效的图纸宽高。"
@@ -408,23 +475,30 @@ struct MeasurementView: View {
 
         isProcessing = true
         statusIsError = false
-        statusMessage = "正在分析照片…"
-        pageConfidence = nil
+        statusMessage = source == .systemDocumentCamera
+            ? "正在准备系统校正后的高清扫描页…"
+            : "正在准备已裁正扫描图…"
+        scanSource = nil
         pageProcessingDuration = nil
         lineProcessingDuration = nil
         let paperSizeMM = selectedPaperSizeMM
         model.updatePaperSize(paperSizeMM)
 
         do {
-            statusMessage = "正在检测纸张、校正透视并均衡文档画面…"
-            let scan = try await scanProcessor.process(image, paperSizeMM: paperSizeMM)
+            let scan = try await scanProcessor.process(
+                image,
+                paperSizeMM: paperSizeMM,
+                source: source
+            )
             guard processingGeneration == generation, !Task.isCancelled else { return }
             let rectifiedImage = scan.scannedImage
-            pageConfidence = scan.pageConfidence
+            scanSource = scan.source
             pageProcessingDuration = scan.totalProcessingDuration
 
             correctedImage = rectifiedImage
-            camera.clearCapturedImage()
+            cancelWerk24Analysis()
+            werk24Analysis = nil
+            werk24ErrorMessage = nil
             statusMessage = "文档扫描完成，正在识别直线与圆…"
 
             do {
@@ -450,7 +524,8 @@ struct MeasurementView: View {
                 ].compactMap { $0 }.joined(separator: "，")
                 let completionMessage = "完成：已自动识别 \(lineResult.lines.count) 条直线、\(lineResult.circles.count) 个圆/圆弧、\(lineResult.polygons.count) 个多边形"
                     + (filteringSummary.isEmpty ? "" : "；\(filteringSummary)")
-                    + (scan.usedOpenCVEnhancement ? "；已用 OpenCV 均衡光照与对比度" : "")
+                    + (scannedPageCount > 1 ? "；本次共扫描 \(scannedPageCount) 页，当前使用第 1 页" : "")
+                    + "；保留高清线条，未应用全图模糊增强"
                     + (scan.warnings.isEmpty ? "" : "；\(scan.warnings.joined(separator: "；"))")
                     + "，可缩放查看或继续手动标点。"
 #if DEBUG
@@ -481,11 +556,6 @@ struct MeasurementView: View {
             correctedImage = nil
             statusMessage = error.localizedDescription
             statusIsError = true
-            camera.clearCapturedImage()
-            processedImageToken = nil
-            if isActive {
-                camera.start()
-            }
         }
 
         guard processingGeneration == generation else { return }
@@ -535,15 +605,18 @@ struct MeasurementView: View {
     private func refreshReadyMessage() {
         guard correctedImage == nil, !isProcessing else { return }
         statusIsError = false
-        statusMessage = "已选择 \(selectedPaper.name)（\(effectivePaperDescription)），请让四角完整入镜。"
+        statusMessage = "已选择 \(selectedPaper.name)（\(effectivePaperDescription)），可以系统扫描或导入已裁正扫描图。"
     }
 
     private func resetForRetake() {
         cancelProcessing()
         correctedImage = nil
-        pageConfidence = nil
+        scanSource = nil
+        scannedPageCount = 1
         pageProcessingDuration = nil
         lineProcessingDuration = nil
+        werk24Analysis = nil
+        werk24ErrorMessage = nil
         model.clear()
         model.clearAutomaticMeasurements()
 #if DEBUG
@@ -551,22 +624,82 @@ struct MeasurementView: View {
 #endif
         statusIsError = false
         refreshReadyMessage()
-        camera.clearCapturedImage()
-        processedImageToken = nil
-        if isActive {
-            camera.start()
-        }
+        selectedScanItem = nil
     }
 
     private func cancelProcessing() {
+        let hadUnfinishedProcessing = isProcessing
         processingTask?.cancel()
         processingTask = nil
         processingGeneration = UUID()
         isProcessing = false
+        showsSystemScanner = false
+        selectedScanItem = nil
+        cancelWerk24Analysis()
+        if hadUnfinishedProcessing {
+            correctedImage = nil
+            scanSource = nil
+            scannedPageCount = 1
+            pageProcessingDuration = nil
+            lineProcessingDuration = nil
+            model.clearAutomaticMeasurements()
+#if DEBUG
+            legacyLineComparison = nil
+#endif
+            statusMessage = "处理已取消，可以重新扫描或导入已裁正扫描图。"
+            statusIsError = false
+        }
+    }
+
+    @MainActor
+    private func startWerk24Analysis(_ image: UIImage) {
+        guard let configuration = werk24Configuration.configuration else {
+            showsWerk24Settings = true
+            return
+        }
+        cancelWerk24Analysis()
+        let generation = UUID()
+        werk24Generation = generation
+        isWerk24Processing = true
+        werk24ErrorMessage = nil
+        werk24Task = Task {
+            do {
+                let result = try await Werk24ProxyClient(configuration: configuration).analyze(
+                    image,
+                    paperSizeMM: selectedPaperSizeMM
+                )
+                guard werk24Generation == generation, !Task.isCancelled else { return }
+                werk24Analysis = result
+            } catch is CancellationError {
+                return
+            } catch {
+                guard werk24Generation == generation, !Task.isCancelled else { return }
+                werk24ErrorMessage = error.localizedDescription
+            }
+            guard werk24Generation == generation else { return }
+            isWerk24Processing = false
+            werk24Task = nil
+        }
+    }
+
+    @MainActor
+    private func cancelWerk24Analysis() {
+        werk24Task?.cancel()
+        werk24Task = nil
+        werk24Generation = UUID()
+        isWerk24Processing = false
     }
 
     private var automaticMeasurementSummary: String {
         "\(model.automaticLines.count) 条直线 · \(model.automaticCircles.count) 个圆弧 · \(model.automaticPolygons.count) 个多边形"
+    }
+}
+
+private enum ScanInputError: LocalizedError {
+    case imageCannotBeDecoded
+
+    var errorDescription: String? {
+        "无法读取所选扫描图，请换一张图片重试。"
     }
 }
 

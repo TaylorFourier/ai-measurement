@@ -15,3 +15,8 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 
+# Werk24 and proxy credentials must never be committed.
+.werk24
+.env
+.env.*
+!.env.example

@@ -5,10 +5,11 @@ struct DemoGuideView: View {
         List {
             Section("智能图纸测量") {
                 guideRow(1, "选择尺寸", "从 ISO A/B/C、JIS B、ANSI、Arch、北美和印刷尺寸中选择，也可输入自定义宽高与横竖方向。")
-                guideRow(2, "对焦并拍摄", "保持图纸平整、四角完整入镜；点按屏幕对焦，双指缩放相机画面。")
-                guideRow(3, "自动读取直线", "拍摄后应用会矫正透视、提取长直线、合并重复共线边，并把纸面长度标在线段旁。")
-                guideRow(4, "缩放与补测", "在结果图上双指缩放，放大后拖动查看；仍可点击并拖动 A/B 点进行手动补测。")
-                guideRow(5, "输入比例", "自动标签显示纸面长度；手动 A/B 结果可按 1:N 换算工程距离。")
+                guideRow(2, "扫描或导入", "使用系统文档相机自动跟踪纸边，并在保存前检查四角；已有扫描图可以直接从相册导入。")
+                guideRow(3, "本地读取图元", "高清扫描页会直接用于提取直线、圆弧和多边形，并把纸面长度标在图元旁。")
+                guideRow(4, "Werk24 云端精读", "配置自有代理后，可主动上传图纸，提取标称尺寸、公差、材料、孔和螺纹；本地结果仍会保留。")
+                guideRow(5, "缩放与补测", "在结果图上双指缩放，放大后拖动查看；仍可点击并拖动 A/B 点进行手动补测。")
+                guideRow(6, "输入比例", "自动标签显示纸面长度；手动 A/B 结果可按 1:N 换算工程距离。")
             }
 
             Section("LiDAR 空间测量") {
@@ -20,7 +21,8 @@ struct DemoGuideView: View {
             Section("本版功能") {
                 Label("支持 65 种以上标准图纸规格与自定义尺寸", systemImage: "checkmark.circle")
                 Label("自动矫正图纸并识别、合并和标注直线尺寸", systemImage: "checkmark.circle")
-                Label("拍摄时点按对焦、双指缩放，拍摄后可缩放和平移查看", systemImage: "checkmark.circle")
+                Label("保存扫描前检查四角，进入结果后可缩放和平移查看", systemImage: "checkmark.circle")
+                Label("可通过安全代理使用 Werk24 V2 提取工程图结构化数据", systemImage: "checkmark.circle")
                 Label("保留手动 A/B 标点与工程比例换算", systemImage: "checkmark.circle")
                 Label("用 ARKit 世界跟踪与 LiDAR 测量三维两点距离", systemImage: "checkmark.circle")
             }
